@@ -18,7 +18,7 @@ The mod does not write anything into the save and can be removed at any time.
 
 ## Requirements
 
-- Workers & Resources: Soviet Republic **1.1.1.9**, 64-bit.
+- Workers & Resources: Soviet Republic **1.1.1.9** or **1.1.1.13**, 64-bit.
 - A plugin loader: [Republic Mod Loader](https://steamcommunity.com/sharedfiles/filedetails/?id=3787969749) (RML) or [TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177).
 - No DLC.
 
@@ -65,6 +65,7 @@ The game still chooses the job and the truck. The plugin then adds the other sto
 
 ## Changes
 
+- **1.0.3.** Works with game version 1.1.1.13: supply base trips were off there.
 - **1.0.2.** A construction office no longer skips a site that needs less than 0.05 t of a resource. Before, such a site was never finished.
 - **1.0.1.** A supply base truck is no longer topped up at its source with cargo that another trip is already bringing to the same storage. Before, the rest came back to the base.
 - **1.0.0.** First release.
