@@ -8,6 +8,7 @@
 
 В файле `efficientlogistics_tesmio.ini` можно настроить число дополнительных остановок, расстояние и минимальный объём груза. Чтобы изменения сохранялись после обновления из Мастерской, скопируйте INI в `tesmioloader/user_config/`. После правки перезапустите игру. По умолчанию грузовик добавляет до трёх остановок. Чтобы отключить изменения для распределительных офисов, установите `logistics = 0`.
 
+- [Эффективная логистика для TesmioLoader в Мастерской Steam](https://steamcommunity.com/sharedfiles/filedetails/?id=3848418665&l=russian)
 - [Оригинальный мод от Fantic](https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097&l=russian)
 - [Исходный проект](https://github.com/pautov-ya/WRSR-EfficientLogistics)
 - [Установка TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177&l=russian)

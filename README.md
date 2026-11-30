@@ -4,6 +4,7 @@
 
 A port of Fantic's Efficient Logistics to the 64-bit Steam build of Workers & Resources: Soviet Republic **1.2.0.9** and **TesmioLoader 0.4.6**. Construction trucks combine deliveries of one material from the same source. Road distribution trucks can add other eligible destinations for the same resource, up to the configured number of stops. The game still chooses the truck and first destination.
 
+- [Efficient Logistics for TesmioLoader on Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3848418665)
 - [Original mod by Fantic](https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097)
 - [Upstream source](https://github.com/pautov-ya/WRSR-EfficientLogistics)
 - [TesmioLoader installation guide](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177)
