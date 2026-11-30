@@ -27,10 +27,12 @@
 // Addresses, formulas and the reasoning: docs/findings.md.
 
 #include "../include/tesmio_plugin.h"
+#include <algorithm>
+#include <cstdint>
 #include <math.h>
 #include <unordered_map>
 
-#define CL_VERSION "1.1.0"
+#define CL_VERSION "1.2.0"
 #define CL_INI     "plugins\\efficientlogistics_tesmio.ini"
 
 // ---------------------------------------------------------------- signatures (1.2.0.9)
@@ -112,10 +114,17 @@ static const short SIG_COPY_SETTINGS[] = {  // FUN_1401fba40(half record, settin
 #define V_STOP_INDEX 0x698   // int: the stop it is going to / at
 #define V_IN         0x4F0   // building*: the one it is in
 #define V_OFFICE     0x4F8   // building*: its workplace
+#define V_SERVICE    0x528   // building*: current loading/unloading target
+#define V_LOADED     0x560   // float: capacity fraction loaded at this stop
+#define V_TRANSFER_PHASE 0x594  // int: 1 loading, 2 transfer complete
+#define V_IDLE_TIME  0x598   // float: elapsed time without a transfer
 #define V_TYPE       0x1748
 // distribution office job (0x80 bytes, office+0xD58)
 #define LJ_RESOURCE  0x00
 #define LJ_SOURCE    0x10
+#define LJ_SOURCE_LINK 0x18  // int: index of the loading link
+#define LJ_AVAILABLE 0x30   // double: stock less outbound reservations
+#define LJ_STOCK_CAP 0x38   // double: source storage capacity
 #define LJ_DEST      0x48
 #define LJ_FILLED    0x68    // double: what the destination holds + has coming
 #define LJ_ROOM      0x70    // double: what it may hold
@@ -129,8 +138,10 @@ static const short SIG_COPY_SETTINGS[] = {  // FUN_1401fba40(half record, settin
 #define REC_LOAD_ON  0x00    // u8: load here
 #define REC_LOAD     0x04    // float: load up to this fraction of the capacity
 #define REC_FILTER   0x08    // vector of 16-byte {resource*, ...}: what is loaded here
+#define REC_LOAD_WAIT 0x28
 #define REC_UNLOAD_ON 0xC8   // u8: unload here
 #define REC_UNLOAD   0xCC    // float
+#define REC_UNLOAD_FILTER 0xD0
 // building
 #define B_POSITION   0x3A0   // float3: its C3D_NODE (+0x320) position (+0x80)
 #define B_OFFICE_SITES 0xF90 // construction office: vector of site*
@@ -162,6 +173,7 @@ static struct {
     int   clearRest;        // throw away what is left after the last site
     int   traceOthers;      // log the stops other vehicles get (research)
     int   logistics;        // distribution office trips too
+    int   mixedCargo;       // combine resources on eligible distribution runs
     int   log;
 } cfg;
 
@@ -501,8 +513,7 @@ static char HookInsertStop(BYTE* truck, BYTE* building, int after, char raw)
 // A road distribution office hands a truck the first job of its list that
 // FUN_1401f8c20 accepts (FUN_140200000): source -> one destination ->
 // office, the load at the source = that destination's free space. The plugin
-// adds the office's other jobs with the same resource and source after the
-// first destination and raises the load.
+// combines the office's compatible jobs from the same source.
 //
 // Cargo in transit lives on the buildings (building+0x9D0 / +0x9B8: vector of
 // {resource*, float}), rebuilt every tick from the trucks' schedules
@@ -515,6 +526,10 @@ typedef char (*FnAccept)(BYTE* world, BYTE* job, BYTE* truck, BYTE* office);
 typedef void (*FnJobUpdate)(BYTE* world, BYTE* office, BYTE* job);
 typedef void (*FnRegister)(BYTE* world, BYTE* truck);
 typedef void (*FnCopySettings)(BYTE* half, BYTE* settings);
+typedef void (*FnReserveFilter)(BYTE* vector, size_t additional);
+typedef void (*FnRefreshLoad)(BYTE* truck);
+typedef char (*FnTransfer)(BYTE* truck, BYTE* target, BYTE* parent, char flags,
+                           char a, char b, char c, char d);
 
 static FnLogDispatch g_logDispatch;
 static FnAccept      g_accept;
@@ -522,8 +537,14 @@ static FnJobUpdate   g_jobUpdate;
 static FnRegister    g_registerA;   // into building+0x9B8
 static FnRegister    g_registerB;   // into building+0x9D0
 static FnCopySettings g_copySettings;
+static FnReserveFilter g_reserveFilter;
+static FnRefreshLoad g_refreshLoad;
+static FnTransfer g_transfer;
+static bool g_mixedHooks;
 
 static std::unordered_map<BYTE*, Plan> g_lplans;    // by truck, under g_lock
+
+#define TYPE_SUPPLY_BASE 0x2B
 
 // The amount of res on board (the game takes the last entry).
 static float CargoOf(const BYTE* truck, const BYTE* res)
@@ -556,6 +577,117 @@ static float UnitCapacity(const BYTE* truck, const BYTE* res)
     int cls = Get<int>(type, T_CLASS);
     if (cls < 0 || cls > 64) return 0.0f;
     return Get<float>(res, R_UNIT + cls * 0x20) * Get<float>(type, T_CAPACITY);
+}
+
+struct CargoFilter {
+    BYTE* resource;
+    float amount;          // amount planned in tonnes (negative after loading is done)
+    uint32_t tag;
+};
+static_assert(sizeof(CargoFilter) == 16);
+static constexpr uint32_t mixedTag = 0x454c4d43;
+static constexpr size_t maxMixedCargo = 1 + MAX_EXTRA;
+
+static CargoFilter ReadFilter(const BYTE* rec, size_t off, size_t i)
+{
+    return Get<CargoFilter>(Item(rec, off, sizeof(CargoFilter), i), 0);
+}
+
+static void AppendFilter(BYTE* rec, size_t off, const CargoFilter& entry)
+{
+    BYTE* end = Ptr(rec, off + 8);
+    Set(end, 0, entry);
+    Set(rec, off + 8, end + sizeof(entry));
+}
+
+// A tagged filter belongs to the mod even after the truck has loaded a save.
+static BYTE* MixedLoadRecord(const BYTE* truck)
+{
+    if (!Count(truck, V_RECORDS, REC_SIZE)) return nullptr;
+    BYTE* rec = Record(truck, 0);
+    const size_t count = Count(rec, REC_FILTER, sizeof(CargoFilter));
+    if (!rec[REC_LOAD_ON] || count < 2 || count > maxMixedCargo ||
+        ReadFilter(rec, REC_FILTER, 0).tag != mixedTag) return nullptr;
+    BYTE* office = Ptr(truck, V_OFFICE);
+    const size_t stops = Count(truck, V_STOPS, 8);
+    if (stops < 3 || stops > maxMixedCargo + 2 || Count(truck, V_RECORDS, REC_SIZE) != stops ||
+        !Stop(truck, 0) || Stop(truck, stops - 1) != office ||
+        TypeId(office) != TYPE_SUPPLY_BASE) return nullptr;
+    return rec;
+}
+
+static void RegisterMixed(const BYTE* truck, const BYTE* rec, size_t list)
+{
+    const int at = Get<int>(truck, V_STOP_INDEX);
+    if (at < 0) return;
+    const size_t stops = Count(truck, V_STOPS, 8);
+    for (size_t i = 0, n = Count(rec, REC_FILTER, sizeof(CargoFilter)); i < n; ++i) {
+        const auto load = ReadFilter(rec, REC_FILTER, i);
+        const float cargo = CargoOf(truck, load.resource);
+        if (at == 0 && load.amount > cargo)
+            AddReserved(Stop(truck, 0), list, load.resource, cargo - load.amount);
+        const float inbound = at == 0 && load.amount > 0.0f ? load.amount : cargo;
+        for (size_t stop = std::max(1, at); stop + 1 < stops; ++stop) {
+            BYTE* building = Stop(truck, stop);
+            BYTE* settings = Record(truck, stop);
+            if (building && settings[REC_UNLOAD_ON] &&
+                FilterHas(settings, REC_UNLOAD_FILTER, load.resource)) {
+                AddReserved(building, list, load.resource, inbound);
+                break;
+            }
+        }
+    }
+}
+
+static void HookRefreshLoad(BYTE* truck)
+{
+    // Stock recalculates a one-resource load against just the next stop.
+    if (!MixedLoadRecord(truck)) g_refreshLoad(truck);
+}
+
+static char HookTransfer(BYTE* truck, BYTE* target, BYTE* parent, char flags,
+                         char a, char b, char c, char d)
+{
+    BYTE* rec = Get<int>(truck, V_STOP_INDEX) == 0 ? MixedLoadRecord(truck) : nullptr;
+    if (!rec || Ptr(truck, V_SERVICE) != Stop(truck, 0))
+        return g_transfer(truck, target, parent, flags, a, b, c, d);
+
+    // Native transfer accepts one total load threshold per stop. Present one
+    // resource at a time at the pickup, and cap that step by its remaining share.
+    // The full filter is available to the scheduler, save system and vehicle UI.
+    BYTE* begin = Ptr(rec, REC_FILTER);
+    BYTE* end = Ptr(rec, REC_FILTER + 8);
+    const float combined = Get<float>(rec, REC_LOAD);
+    for (BYTE* item = begin; item != end; item += sizeof(CargoFilter)) {
+        auto entry = Get<CargoFilter>(item, 0);
+        if (entry.amount <= 0.0f) continue;
+        const float capacity = UnitCapacity(truck, entry.resource);
+        const float remaining = entry.amount - CargoOf(truck, entry.resource);
+        const bool transfer = capacity > 0.0f && remaining > 0.001f;
+        if (transfer) {
+            const float limit = Get<float>(truck, V_LOADED) + remaining / capacity;
+            Set(rec, REC_LOAD, std::min(limit, 0.99999f));
+            Set(rec, REC_FILTER, item);
+            Set(rec, REC_FILTER + 8, item + sizeof(CargoFilter));
+            const char done = g_transfer(truck, target, parent, flags, a, b, c, d);
+            Set(rec, REC_FILTER, begin);
+            Set(rec, REC_FILTER + 8, end);
+            Set(rec, REC_LOAD, combined);
+            if (!done) return 0;
+        }
+        Set(item, 8, -entry.amount);
+        Set(truck, V_IDLE_TIME, 0.0f);
+        if (cfg.log) Logf("EfficientLogistics  [mixed] truck %p loaded %p: %.3f / %.3f t",
+                          truck, entry.resource, CargoOf(truck, entry.resource), entry.amount);
+        if (transfer) {
+            if (item + sizeof(CargoFilter) == end) return 1;
+            // Native transfer marked the stop complete after one resource.
+            // Keep the loading phase active while more entries remain.
+            Set(truck, V_TRANSFER_PHASE, 1);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // What FUN_14044dd60 puts on an unload stop for res (vehicles of class 0x11
@@ -602,19 +734,151 @@ static void CorrectFor(BYTE* truck, size_t list)
 
 static void HookRegisterA(BYTE* world, BYTE* truck)
 {
+    if (truck && g_mixedHooks) {
+        if (BYTE* rec = MixedLoadRecord(truck)) {
+            RegisterMixed(truck, rec, B_RESERVED_A);
+            return;
+        }
+    }
     g_registerA(world, truck);
     if (truck) CorrectFor(truck, B_RESERVED_A);
 }
 
 static void HookRegisterB(BYTE* world, BYTE* truck)
 {
+    if (truck && g_mixedHooks) {
+        if (BYTE* rec = MixedLoadRecord(truck)) {
+            RegisterMixed(truck, rec, B_RESERVED_B);
+            return;
+        }
+    }
     g_registerB(world, truck);
     if (truck) CorrectFor(truck, B_RESERVED_B);
 }
 
 struct LogCandidate { BYTE* dest; BYTE* job; float free; };
 
-#define TYPE_SUPPLY_BASE 0x2B   // road distribution office; the only kind tested
+static void InitDelivery(BYTE* rec, BYTE* settings, const BYTE* job)
+{
+    if (settings) {
+        g_copySettings(rec, settings);
+        g_copySettings(rec + REC_UNLOAD_ON, settings + REC_UNLOAD_ON);
+    }
+    Set(rec, REC_UNLOAD_FILTER + 8, Ptr(rec, REC_UNLOAD_FILTER));
+    Set<BYTE*>(rec, 0x190, nullptr);
+    rec[REC_LOAD_ON] = 0;
+    rec[REC_UNLOAD_ON] = 1;
+    Set(rec, REC_LOAD, 1.0f);
+    Set(rec, REC_UNLOAD, 1.0f);
+    if (job[0x78]) rec[0xF0] = 0;
+}
+
+static float AvailableForPickup(const BYTE* office, const BYTE* job)
+{
+    const int linkIndex = Get<int>(job, LJ_SOURCE_LINK);
+    if (linkIndex < 0 || (size_t)linkIndex >= Count(office, B_LINKS, 8)) return 0.0f;
+    BYTE* link = Ptr(Item(office, B_LINKS, 8, linkIndex), 0);
+    BYTE* settings = link ? Ptr(link, 0x10) : nullptr;
+    if (!settings) return 0.0f;
+    return (float)(Get<double>(job, LJ_AVAILABLE) -
+                   Get<float>(settings, REC_LOAD) * Get<double>(job, LJ_STOCK_CAP));
+}
+
+static bool ExtendMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* settings, BYTE* primary, float load)
+{
+    const int cls = Get<int>(Ptr(truck, V_TYPE), T_CLASS);
+    // Covered and open hulls share their cargo space. Tankers and other
+    // specialty vehicles use separate loading rules.
+    if (!cfg.mixedCargo || !g_mixedHooks || (cls != 0 && cls != 1) ||
+        Get<int>(truck, V_STOP_INDEX) != 0 || CargoTotal(truck) != 0.0f ||
+        Ptr(truck, 0x398) || Count(truck, 0x3A0, 8)) return false;
+
+    BYTE* source = Stop(truck, 0);
+    BYTE* first = Stop(truck, 1);
+    BYTE* firstRec = Record(truck, 1);
+    if (!firstRec[REC_UNLOAD_ON] || Count(firstRec, REC_UNLOAD_FILTER, sizeof(CargoFilter)) != 1 ||
+        !FilterHas(firstRec, REC_UNLOAD_FILTER, primary)) return false;
+    const float primaryCapacity = UnitCapacity(truck, primary);
+    if (!(primaryCapacity > 0.0f && load > 0.0f)) return false;
+
+    BYTE* stops[maxMixedCargo] = {first};
+    size_t stopCount = 1;
+    CargoFilter manifest[maxMixedCargo] = {{primary, load * primaryCapacity, mixedTag}};
+    size_t count = 1;
+    float used = load;
+    BYTE* last = first;
+    BYTE* refreshJob = nullptr;
+    for (int extra = 0; extra < cfg.maxExtra; ++extra) {
+        BYTE* bestJob = nullptr;
+        size_t bestStop = 0;
+        float bestAmount = 0.0f;
+        float bestCapacity = 0.0f;
+        float bestDistance = INFINITY;
+        for (size_t i = 0, n = Count(office, B_JOBS, 0x80); i < n; ++i) {
+            BYTE* job = Item(office, B_JOBS, 0x80, i);
+            BYTE* res = Ptr(job, LJ_RESOURCE);
+            BYTE* dest = Ptr(job, LJ_DEST);
+            if (!res || !dest || Ptr(job, LJ_SOURCE) != source || res == Ptr(world, W_SPECIAL) ||
+                dest == source || dest == office || TypeId(dest) == 0x14) continue;
+            auto* end = manifest + count;
+            if (std::find_if(manifest, end, [res](const CargoFilter& entry) {
+                return entry.resource == res;
+            }) != end) continue;
+            if (cfg.maxDistance > 0.0f && Distance(first, dest) > cfg.maxDistance) continue;
+            const size_t stop = std::find(stops, stops + stopCount, dest) - stops;
+            const float distance = stop < stopCount ? -1.0f : Distance(last, dest);
+            if (distance >= bestDistance) continue;
+
+            const float cap = UnitCapacity(truck, res);
+            if (!(cap > 0.0f) || g_capacity(truck, res, 0, 0) <= 0.0f) continue;
+            const float room = (float)(Get<double>(job, LJ_ROOM) - Get<double>(job, LJ_FILLED)) - 0.05f;
+            const float amount = std::min({room, cap * (1.0f - used), AvailableForPickup(office, job)});
+            if (!(amount >= cfg.minExtra) || !g_accept(world, job, truck, office)) continue;
+            bestJob = job;
+            bestStop = stop;
+            bestDistance = distance;
+            bestAmount = amount;
+            bestCapacity = cap;
+        }
+        if (!bestJob) break;
+
+        BYTE* dest = Ptr(bestJob, LJ_DEST);
+        if (bestStop == stopCount) {
+            const size_t before = Count(truck, V_STOPS, 8);
+            g_insertStop(truck, dest, (int)stopCount, 1);
+            if (Count(truck, V_STOPS, 8) != before + 1 || Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
+                Stop(truck, stopCount + 1) != dest) break;
+            InitDelivery(Record(truck, stopCount + 1), settings, bestJob);
+            stops[stopCount++] = dest;
+            last = dest;
+        }
+        BYTE* delivery = Record(truck, bestStop + 1);
+        BYTE* res = Ptr(bestJob, LJ_RESOURCE);
+        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
+        AppendFilter(delivery, REC_UNLOAD_FILTER, {res, 0.0f, 0});
+        manifest[count++] = {res, bestAmount, mixedTag};
+        used += bestAmount / bestCapacity;
+        refreshJob = bestJob;
+    }
+    if (count == 1) return false;
+
+    BYTE* rec = Record(truck, 0);
+    // Undo the stock dispatch's reservation for its original source and
+    // destination before publishing this trip's per-resource reservations.
+    AddReserved(source, B_RESERVED_B, primary, primaryCapacity * load);
+    AddReserved(first, B_RESERVED_B, primary, -GameReserved(truck, Record(truck, 1), primary, primaryCapacity));
+    g_reserveFilter(rec + REC_FILTER, count - 1);
+    Set(rec, REC_FILTER + 8, Ptr(rec, REC_FILTER));
+    for (size_t i = 0; i < count; ++i) AppendFilter(rec, REC_FILTER, manifest[i]);
+    Set(rec, REC_LOAD, std::min(used, 1.0f));
+    rec[REC_LOAD_WAIT] = 0;
+    RegisterMixed(truck, rec, B_RESERVED_B);
+    // Every selected job shares a source. One refresh covers them all.
+    g_jobUpdate(world, office, refreshJob);
+    if (cfg.log) Logf("EfficientLogistics  [mixed] truck %p: %zu resources to %zu destinations, %.1f%% full",
+                      truck, count, stopCount, used * 100.0f);
+    return true;
+}
 
 static const char* ExtendLogistics(BYTE* world, BYTE* truck, BYTE* office)
 {
@@ -631,7 +895,7 @@ static const char* ExtendLogistics(BYTE* world, BYTE* truck, BYTE* office)
     if (!rec0[REC_LOAD_ON] || Count(rec0, REC_FILTER, 16) != 1) return "not one resource loaded";
     BYTE* res = Ptr(Item(rec0, REC_FILTER, 16, 0), 0);
     if (!res || res == Ptr(world, W_SPECIAL)) return "special resource";
-    if (TypeId(first) == 0x14 || TypeId(source) == 0x14) return "not a storage trip";
+    if (TypeId(first) == 0x14) return "not a storage trip";
 
     float cap = g_capacity(truck, res, 0, 0);
     if (!(cap > 0.0f)) return "no capacity";
@@ -646,6 +910,8 @@ static const char* ExtendLogistics(BYTE* world, BYTE* truck, BYTE* office)
         BYTE* link = Ptr(Item(office, B_LINKS, 8, 0), 0);
         if (link) settings = Ptr(link, 0x10);
     }
+    if (ExtendMixed(world, truck, office, settings, res, load)) return nullptr;
+    if (TypeId(source) == 0x14) return "not a storage trip";
 
     LogCandidate cand[64];
     int nc = 0;
@@ -695,18 +961,7 @@ static const char* ExtendLogistics(BYTE* world, BYTE* truck, BYTE* office)
         // Set up as the dispatch does its destination: the office's
         // settings (fill limits and the other conditions) copied in, the
         // unload filter left empty.
-        BYTE* rec = Record(truck, after + 1);
-        if (settings) {
-            g_copySettings(rec, settings);
-            g_copySettings(rec + REC_UNLOAD_ON, settings + 200);
-            Set<BYTE*>(rec, 0xD8, Ptr(rec, 0xD0));
-        }
-        Set<BYTE*>(rec, 0x190, 0);
-        rec[REC_LOAD_ON]   = 0;
-        rec[REC_UNLOAD_ON] = 1;
-        Set<float>(rec, REC_LOAD, 1.0f);
-        Set<float>(rec, REC_UNLOAD, 1.0f);
-        if (Get<BYTE>(job, 0x78)) rec[0xF0] = 0;
+        InitDelivery(Record(truck, after + 1), settings, job);
 
         jobs[plan.n] = job;
         plan.s[plan.n++] = { dest, after + 1, amount };
@@ -789,6 +1044,8 @@ static constexpr unsigned transitCalls[]{0x16ca59};
 static constexpr unsigned logisticsCalls[]{0x1fff7d, 0x1fffc8};
 static constexpr unsigned registerACalls[]{0x15496e};
 static constexpr unsigned registerBCalls[]{0x154ace};
+static constexpr unsigned refreshLoadCalls[]{0x6d16d5};
+static constexpr unsigned roadTransferCalls[]{0x6ce523};
 
 struct CallPatch {
     BYTE* site;
@@ -884,6 +1141,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     cfg.clearRest   = H->configInt(CL_INI, "efficientlogistics", "clear_rest", 1);
     cfg.traceOthers = H->configInt(CL_INI, "efficientlogistics", "trace_others", 0);
     cfg.logistics   = H->configInt(CL_INI, "efficientlogistics", "logistics", 1);
+    cfg.mixedCargo  = H->configInt(CL_INI, "efficientlogistics", "mixed_cargo", 1);
     cfg.margin      = ConfigFloat("load_margin_t", 0.2f, 0.0f, 1.0f);
     Logf("EfficientLogistics  v%s init: up to %d extra sites, max distance %.0f m, min %.2f t, margin %.2f t",
          CL_VERSION, cfg.maxExtra, cfg.maxDistance, cfg.minExtra, cfg.margin);
@@ -963,9 +1221,35 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
             Prepare(distribution, logisticsCalls, ld, page + 0x40);
             Prepare(distribution + LOG_DISPATCH_CALLS, registerACalls, ra, page + 0x60);
             Prepare(distribution + LOG_DISPATCH_CALLS + REGISTER_CALLS, registerBCalls, rb, page + 0x80);
+            const bool ready = Redirect(distribution);
             Logf("EfficientLogistics  [logistics] dispatch +%06llX, register +%06llX / +%06llX: %s",
                  (unsigned long long)(ld - g_exeBase), (unsigned long long)(ra - g_exeBase),
-                 (unsigned long long)(rb - g_exeBase), Redirect(distribution) ? "hooked" : "refused");
+                 (unsigned long long)(rb - g_exeBase), ready ? "hooked" : "refused");
+            if (ready) {
+                BYTE* reserve = g_exeBase + 0x0c9690;
+                BYTE* refresh = g_exeBase + 0x6e4240;
+                BYTE* transfer = g_exeBase + 0x6bdd00;
+                static constexpr BYTE reserveEntry[]{0x48,0x83,0xec,0x28,0x4c,0x8b,0x51,0x10,
+                                                     0x4c,0x8b,0xc9,0x4c,0x8b,0x41,0x08};
+                static constexpr BYTE refreshEntry[]{0x41,0x56,0x48,0x83,0xec,0x60,0x48,0x8b,0x81,
+                                                     0xf8,0x04,0x00,0x00,0x4c,0x8b,0xf1};
+                static constexpr BYTE transferEntry[]{0x48,0x8b,0xc4,0x44,0x88,0x48,0x20,0x4c,0x89,0x40,0x18,
+                                                      0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
+                if (memcmp(reserve, reserveEntry, sizeof(reserveEntry)) == 0 &&
+                    memcmp(refresh, refreshEntry, sizeof(refreshEntry)) == 0 &&
+                    memcmp(transfer, transferEntry, sizeof(transferEntry)) == 0) {
+                    g_reserveFilter = (FnReserveFilter)reserve;
+                    g_refreshLoad   = (FnRefreshLoad)refresh;
+                    g_transfer      = (FnTransfer)transfer;
+                    WriteJump(page + 0xa0, (void*)HookRefreshLoad);
+                    WriteJump(page + 0xc0, (void*)HookTransfer);
+                    CallPatch mixed[2];
+                    Prepare(mixed, refreshLoadCalls, refresh, page + 0xa0);
+                    Prepare(mixed + 1, roadTransferCalls, transfer, page + 0xc0);
+                    g_mixedHooks = Redirect(mixed);
+                }
+                Logf("EfficientLogistics  [mixed] cargo hooks %s", g_mixedHooks ? "ready" : "unavailable");
+            }
         }
     }
     Logf("EfficientLogistics  dispatch +%06llX, transit +%06llX, need +%06llX, capacity +%06llX, insert stop +%06llX: hooked",

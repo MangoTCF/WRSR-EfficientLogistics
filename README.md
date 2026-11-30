@@ -2,7 +2,10 @@
 
 [Читать по-русски](README_RU.md)
 
-A port of Fantic's Efficient Logistics to the 64-bit Steam build of Workers & Resources: Soviet Republic **1.2.0.9** and **TesmioLoader 0.4.6**. Construction trucks combine deliveries of one material from the same source. Road distribution trucks can add other eligible destinations for the same resource, up to the configured number of stops. The game still chooses the truck and first destination.
+A port of Fantic's Efficient Logistics to the 64-bit Steam build of Workers & Resources: Soviet Republic **1.2.0.9** and **TesmioLoader 0.4.6**. The game chooses the truck and first delivery. Efficient Logistics uses spare space to combine compatible deliveries.
+
+- Covered and open-hull trucks at road distribution offices can pick up several resources at the same stop and deliver them to one or several destinations. For example, a covered truck can pick up food and clothes together and unload both at a shop.
+- Construction trucks combine deliveries of a single material. Road distribution trucks can also combine deliveries of one resource to several destinations.
 
 - [Efficient Logistics for TesmioLoader on Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3848418665)
 - [Original mod by Fantic](https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097)
@@ -26,9 +29,10 @@ Copy `efficientlogistics_tesmio.ini` to `tesmioloader/user_config/` so your chan
 | `load_margin_t` | 0.2 | Construction load margin in tonnes |
 | `clear_rest` | 1 | Discard leftover construction cargo after the last worksite |
 | `logistics` | 1 | Include road distribution offices |
+| `mixed_cargo` | 1 | Use spare space for other compatible cargo at the same pickup. The extra stops setting also caps the number of additional resources |
 | `log` | 0 | Write dispatch decisions to `tesmioloader.log` |
 
-Trip plans live in memory. After loading a saved republic the game estimates cargo in transit using the truck's remaining stops, which can temporarily change dispatch decisions. Only construction offices and road distribution offices are in scope.
+Single-resource trip shares live in memory. After loading a saved republic the game estimates cargo in transit from the truck's remaining stops, which can temporarily change dispatch decisions.
 
 ## Build
 
