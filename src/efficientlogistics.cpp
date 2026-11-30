@@ -4,7 +4,7 @@
 //
 // Each office tick builds a list of jobs, one per site and resource
 // (FUN_14014eb10: the site's need = required - delivered - in transit), picks
-// a truck for each and hands it over in FUN_140150960 (the dispatch): the
+// a truck for each and hands it over in FUN_140169440 (the dispatch): the
 // schedule becomes source -> site -> office and the load at the source is
 // what that one site still needs (stop record 0, +4: fraction of the truck's
 // capacity). A 20 t truck carrying 5 t, then 2 t, then 10 t makes three trips.
@@ -15,7 +15,7 @@
 // their sum. The game's unloading already stops at what a site needs (+1 t),
 // so the rest stays on the truck for the next site.
 //
-// Cargo in transit is counted per truck by FUN_1401541a0: a site anywhere
+// Cargo in transit is counted per truck by FUN_14016cad0: a site anywhere
 // ahead in its schedule gets the truck's whole planned load. With several
 // sites on board that would reserve the full load at each of them, so its
 // one call is redirected and answered from the plugin's plan for the truck.
@@ -30,71 +30,63 @@
 #include <math.h>
 #include <unordered_map>
 
-#define CL_VERSION "1.0.3"
-#define CL_INI     "plugins\\efficientlogistics.ini"
+#define CL_VERSION "1.1.0"
+#define CL_INI     "plugins\\efficientlogistics_tesmio.ini"
 
-// ---------------------------------------------------------------- signatures (1.1.1.9)
-static const short SIG_DISPATCH[] = {       // FUN_140150960(world, job*, office) -> char
+// ---------------------------------------------------------------- signatures (1.2.0.9)
+static const short SIG_DISPATCH[] = {       // FUN_140169440(world, job*, office) -> char
     0x48,0x8b,0xc4, 0x41,0x56, 0x48,0x81,0xec,0x80,0x00,0x00,0x00, 0x48,0xc7,0x40,0xa8,0xfe,0xff,0xff,0xff,
     0x48,0x89,0x58,0x08, 0x48,0x89,0x68,0x10, 0x48,0x89,0x70,0x18,
 };
-static const short SIG_TRANSIT[] = {        // FUN_1401541a0(world, resource, truck, site, char) -> float
+static const short SIG_TRANSIT[] = {        // FUN_14016cad0(world, resource, truck, site, char) -> float
     0x48,0x89,0x5c,0x24,0x10, 0x56, 0x48,0x83,0xec,0x20, 0x49,0x8b,0xd9, 0x4d,0x8b,0xd0, 0x4c,0x8b,0xda,
     0x48,0x8b,0xf1, 0x0f,0x57,0xc0, 0x48,0x85,0xd2,
 };
-static const short SIG_NEED[] = {           // FUN_1401544a0(world, site, resource, char, float*) -> float
+static const short SIG_NEED[] = {           // FUN_14016cdd0(world, site, resource, char, float*) -> float
     0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18, 0x48,0x89,0x7c,0x24,0x20,
     0x41,0x56, 0x48,0x83,0xec,0x30, 0x48,0x8b,0x74,0x24,0x60,
 };
-static const short SIG_CAPACITY[] = {       // FUN_1406bddb0(truck, resource, char full, char) -> float
+static const short SIG_CAPACITY[] = {       // FUN_1406f1e00(truck, resource, char full, char) -> float
     0x48,0x89,0x5c,0x24,0x18, 0x48,0x89,0x74,0x24,0x20, 0x57, 0x41,0x54, 0x41,0x56,
-    0x48,0x3b,0x15,-1,-1,-1,-1, 0x4c,0x8b,0xd2, 0x4c,0x8b,0x99,0x08,0x17,0x00,0x00,
+    0x48,0x3b,0x15,-1,-1,-1,-1, 0x4c,0x8b,0xd2, 0x4c,0x8b,0x99,0x48,0x17,0x00,0x00,
 };
-static const short SIG_INSERT_STOP[] = {    // FUN_14067d5d0(truck, building, after, raw) -> char
+static const short SIG_INSERT_STOP[] = {    // FUN_1406afac0(truck, building, after, raw) -> char
     0x48,0x89,0x54,0x24,0x10, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57,
     0x48,0x81,0xec,0xe0,0x01,0x00,0x00, 0x48,0xc7,0x44,0x24,0x30,0xfe,0xff,0xff,0xff,
     0x48,0x89,0x9c,0x24,0x30,0x02,0x00,0x00,
 };
-static const short SIG_DISCARD[] = {        // FUN_1406beee0(vehicle, char) - the "discard cargo" button
+static const short SIG_DISCARD[] = {        // FUN_1406f2f30(vehicle, char) - the "discard cargo" button
     0x40,0x57, 0x41,0x57, 0x48,0x83,0xec,0x38, 0x48,0x8b,0x81,0xa8,0x03,0x00,0x00, 0x45,0x33,0xff,
     0x48,0x2b,0x81,0xa0,0x03,0x00,0x00,
 };
 // logistics
-static const short SIG_LOG_DISPATCH[] = {   // FUN_1401e5480(world, truck, office) -> bool
+static const short SIG_LOG_DISPATCH[] = {   // FUN_140200000(world, truck, office) -> bool
     0x4c,0x8b,0xdc, 0x53, 0x55, 0x56, 0x57, 0x41,0x55, 0x48,0x83,0xec,0x70, 0x49,0x8d,0x98,0x58,0x0d,0x00,0x00,
     0x45,0x0f,0x29,0x43,0xa8, 0x48,0x8b,0x43,0x08, 0x49,0x8b,0xe8,
 };
-static const short SIG_ACCEPT[] = {         // FUN_1401de2b0(world, job, truck, office) -> bool
-    0x40,0x53, 0x55, 0x57, 0x41,0x54, 0x48,0x83,0xec,0x48, 0x4d,0x8b,0x99,0x38,0x0d,0x00,0x00, 0x45,0x32,0xe4,
-    0x48,0x63,0x42,0x18, 0x49,0x8b,0xd8,
+static const short SIG_ACCEPT[] = {         // FUN_1401f8c20(world, job, truck, office) -> bool
+    0x40,0x55, 0x56, 0x41,0x55, 0x41,0x56, 0x48,0x83,0xec,0x78,
+    0x4d,0x8b,0x99,0x38,0x0d,0x00,0x00, 0x45,0x32,0xed, 0x48,0x63,0x42,0x18,
 };
-static const short SIG_JOB_UPDATE[] = {     // FUN_1401e4b10(world, office, job)
+static const short SIG_JOB_UPDATE[] = {     // FUN_1401ff690(world, office, job)
     0x48,0x85,0xd2, 0x0f,0x84,0xa0,0x00,0x00,0x00, 0x48,0x89,0x5c,0x24,0x10, 0x48,0x89,0x6c,0x24,0x18, 0x57,
     0x48,0x83,0xec,0x20, 0x49,0x8b,0xf8, 0x48,0x8b,0xda,
 };
-// The two wrappers of FUN_140429a80 the per-tick rebuild calls (r8b = 1 / 0).
+// The two wrappers of FUN_14044dd60 the per-tick rebuild calls (r8b = 1 / 0).
 static const short SIG_REGISTER_A[] = {
-    0x48,0x85,0xd2, 0x74,0x1d, 0x48,0x8b,0x82,0x08,0x17,0x00,0x00, 0x48,0x85,0xc0, 0x74,0x09,
-    0x83,0xb8,0x94,0x02,0x00,0x00,0x04, 0x74,0x08, 0x41,0xb0,0x01, 0xe9,
+    0x48,0x85,0xd2, 0x74,0x1d, 0x48,0x8b,0x82,0x48,0x17,0x00,0x00, 0x48,0x85,0xc0, 0x74,0x09,
+    0x83,0xb8,0xb8,0x02,0x00,0x00,0x04, 0x74,0x08, 0x41,0xb0,0x01, 0xe9,
 };
 static const short SIG_REGISTER_B[] = {
-    0x48,0x85,0xd2, 0x74,0x1d, 0x48,0x8b,0x82,0x08,0x17,0x00,0x00, 0x48,0x85,0xc0, 0x74,0x09,
-    0x83,0xb8,0x94,0x02,0x00,0x00,0x04, 0x74,0x08, 0x45,0x33,0xc0, 0xe9,
+    0x48,0x85,0xd2, 0x74,0x1d, 0x48,0x8b,0x82,0x48,0x17,0x00,0x00, 0x48,0x85,0xc0, 0x74,0x09,
+    0x83,0xb8,0xb8,0x02,0x00,0x00,0x04, 0x74,0x08, 0x45,0x33,0xc0, 0xe9,
 };
-static const short SIG_COPY_SETTINGS[] = {  // FUN_1401e0fc0(half record, settings) in 1.1.1.9, +1E0F40 in 1.1.1.13
+static const short SIG_COPY_SETTINGS[] = {  // FUN_1401fba40(half record, settings)
     0x48,0x89,0x5c,0x24,0x08, 0x57, 0x48,0x83,0xec,0x20, 0x0f,0xb6,0x02, 0x48,0x8b,0xda, 0x88,0x01, 0x48,0x8b,0xf9,
     0x8b,0x42,0x04, 0x48,0x83,0xc2,0x08, 0x89,0x41,0x04, 0x48,0x83,0xc1,0x08, 0xe8,-1,-1,-1,-1,
 };
-// FUN_1401e7940(_, destination, resource, truck) -> double: what a
-// destination can still take, as a fraction of the truck; called once, by
-// the top-up at the source FUN_1406b0240.
-static const short SIG_FREE_ROOM[] = {
-    0x48,0x89,0x5c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18, 0x48,0x89,0x4c,0x24,0x08, 0x57, 0x48,0x83,0xec,0x50,
-    0x49,0x8b,0xf1, 0x49,0x8b,0xf8, 0x48,0x8b,0xda, 0x48,0x85,0xd2, 0x0f,0x84,-1,-1,-1,-1,
-};
-#define FREE_ROOM_CALLS    1
 #define LOG_DISPATCH_CALLS 2
-#define REGISTER_CALLS     1        // each, in the rebuild FUN_140139a70
+#define REGISTER_CALLS     1        // each, in the rebuild FUN_1401523b0
 
 #define DISPATCH_CALLS 3            // 2 in the office tick, 1 elsewhere
 #define TRANSIT_CALLS  1            // FUN_140154090, the in-transit sum
@@ -103,8 +95,8 @@ static const short SIG_FREE_ROOM[] = {
 
 // ---------------------------------------------------------------- game layout
 // world
-#define W_WORKERS    0xC2C8  // resource*: workers
-#define W_SPECIAL    0xC3B8  // resource* the reservations count as another one
+#define W_WORKERS    0xC368  // resource*: workers
+#define W_SPECIAL    0xC458  // resource* the reservations count as another one
 // office job (0x40 bytes, FUN_14014eb10)
 #define J_SITE       0x00
 #define J_SOURCE     0x08
@@ -120,7 +112,7 @@ static const short SIG_FREE_ROOM[] = {
 #define V_STOP_INDEX 0x698   // int: the stop it is going to / at
 #define V_IN         0x4F0   // building*: the one it is in
 #define V_OFFICE     0x4F8   // building*: its workplace
-#define V_TYPE       0x1708
+#define V_TYPE       0x1748
 // distribution office job (0x80 bytes, office+0xD58)
 #define LJ_RESOURCE  0x00
 #define LJ_SOURCE    0x10
@@ -128,8 +120,8 @@ static const short SIG_FREE_ROOM[] = {
 #define LJ_FILLED    0x68    // double: what the destination holds + has coming
 #define LJ_ROOM      0x70    // double: what it may hold
 // vehicle type
-#define T_CLASS      0x8600  // int: cargo class (7 = passengers, 0x11 drums, 0x12 = machines)
-#define T_CAPACITY   0x8604  // float
+#define T_CLASS      0x8650  // int: cargo class (7 = passengers, 0x11 drums, 0x12 = machines)
+#define T_CAPACITY   0x8654  // float
 // resource: float unit per cargo class at +0xCC + class * 0x20
 #define R_UNIT       0xCC
 // stop settings (0x198 bytes)
@@ -257,7 +249,7 @@ static bool Finished(BYTE* truck, const Plan& p)
     return true;
 }
 
-// FUN_1401541a0: what this truck brings to site. The game finds the site's
+// FUN_14016cad0: what this truck brings to site. The game finds the site's
 // first stop from the current one on: ahead -> the whole planned load, at it
 // -> what is on board. With a plan: ahead -> the site's share, at it -> no
 // more than the share.
@@ -463,7 +455,7 @@ static char HookDispatch(BYTE* world, BYTE* job, BYTE* office)
 }
 
 // ---------------------------------------------------------------- trace (ini trace_others)
-// Research for other vehicles (distribution offices ...): FUN_14067d5d0 is
+// Research for other vehicles (distribution offices ...): FUN_1406afac0 is
 // hooked inline and each stop given to a vehicle whose workplace is not a
 // construction office goes to the log with the caller, the workplace's type
 // id and what the stop loads / unloads. The first 400 only.
@@ -473,8 +465,8 @@ static int TypeId(const BYTE* building)
 {
     if (!building || !ReadablePtr(building + 0x318, 8)) return -1;
     BYTE* type = Ptr(building, 0x318);
-    if (!type || !ReadablePtr(type + 0x360, 4)) return -1;
-    return Get<int>(type, 0x360);
+    if (!type || !ReadablePtr(type + 0x368, 4)) return -1;
+    return Get<int>(type, 0x368);
 }
 
 static char HookInsertStop(BYTE* truck, BYTE* building, int after, char raw)
@@ -507,14 +499,14 @@ static char HookInsertStop(BYTE* truck, BYTE* building, int after, char raw)
 
 // ---------------------------------------------------------------- logistics
 // A road distribution office hands a truck the first job of its list that
-// FUN_1401de2b0 accepts (FUN_1401e5480): source -> one destination ->
+// FUN_1401f8c20 accepts (FUN_140200000): source -> one destination ->
 // office, the load at the source = that destination's free space. The plugin
 // adds the office's other jobs with the same resource and source after the
 // first destination and raises the load.
 //
 // Cargo in transit lives on the buildings (building+0x9D0 / +0x9B8: vector of
 // {resource*, float}), rebuilt every tick from the trucks' schedules
-// (FUN_140139a70 -> FUN_140429a80): an unload stop ahead counts the whole
+// (FUN_1401523b0 -> FUN_14044dd60): an unload stop ahead counts the whole
 // truck while it is empty, and a stop the plugin added counts nothing (no
 // unload filter). The two calls of the rebuild are redirected and corrected
 // from the plan: each destination counts its share.
@@ -560,12 +552,13 @@ static void AddReserved(BYTE* building, size_t list, const BYTE* res, float delt
 static float UnitCapacity(const BYTE* truck, const BYTE* res)
 {
     BYTE* type = Ptr(truck, V_TYPE);
+    if (!type) return 0.0f;
     int cls = Get<int>(type, T_CLASS);
     if (cls < 0 || cls > 64) return 0.0f;
     return Get<float>(res, R_UNIT + cls * 0x20) * Get<float>(type, T_CAPACITY);
 }
 
-// What FUN_140429a80 puts on an unload stop for res (vehicles of class 0x11
+// What FUN_14044dd60 puts on an unload stop for res (vehicles of class 0x11
 // are not planned).
 static float GameReserved(const BYTE* truck, const BYTE* rec, const BYTE* res, float unitCap)
 {
@@ -607,55 +600,16 @@ static void CorrectFor(BYTE* truck, size_t list)
 }
 
 
-// A truck arriving at its source is topped up (FUN_1406b0240) to what its
-// next destination can still take. For a storage the game takes its free
-// room without the cargo already on the way (FUN_1401e7940). The office
-// does not send a second truck while the first one is due, but a planned
-// trip brings a share to a destination the office knows nothing of - so the
-// second truck would load that share again. Taken off here; the top-up has
-// already taken this truck itself off the destination's in-transit.
-typedef double (*FnFreeRoom)(void* a, BYTE* dest, BYTE* res, BYTE* truck);
-static FnFreeRoom g_freeRoom;
-
-static double HookFreeRoom(void* a, BYTE* dest, BYTE* res, BYTE* truck)
-{
-    double r = g_freeRoom(a, dest, res, truck);
-    if (!dest || !res || !truck || r <= 0.0) return r;
-    int type = TypeId(dest);
-    if (type == 0 || type == 0x14) return r;               // the game counts the cargo on the way there
-    bool planned = false;
-    EnterCriticalSection(&g_lock);
-    for (auto& kv : g_lplans) {
-        if (kv.first == truck || kv.second.res != res) continue;
-        int at = Get<int>(kv.first, V_STOP_INDEX);
-        for (int i = 0; i < kv.second.n; ++i)
-            if (kv.second.s[i].site == dest && kv.second.s[i].index >= at) planned = true;
-    }
-    LeaveCriticalSection(&g_lock);
-    if (!planned) return r;
-    float coming = 0.0f;
-    for (size_t i = 0, n = Count(dest, B_RESERVED_B, 16); i < n; ++i)
-        if (Ptr(Item(dest, B_RESERVED_B, 16, i), 0) == res) coming = Get<float>(Item(dest, B_RESERVED_B, 16, i), 8);
-    float cap = g_capacity(truck, res, 0, 0);
-    if (coming <= 0.0f || !(cap > 0.0f)) return r;
-    double fixed = r - coming / cap;
-    if (fixed < 0.0) fixed = 0.0;
-    if (cfg.log)
-        Logf("EfficientLogistics  [logistics] truck %p tops up at the source: %p takes %.2f t, %.2f t of it already on the way",
-             truck, dest, r * cap, coming);
-    return fixed;
-}
-
 static void HookRegisterA(BYTE* world, BYTE* truck)
 {
     g_registerA(world, truck);
-    if (truck && !g_lplans.empty()) CorrectFor(truck, B_RESERVED_A);
+    if (truck) CorrectFor(truck, B_RESERVED_A);
 }
 
 static void HookRegisterB(BYTE* world, BYTE* truck)
 {
     g_registerB(world, truck);
-    if (truck && !g_lplans.empty()) CorrectFor(truck, B_RESERVED_B);
+    if (truck) CorrectFor(truck, B_RESERVED_B);
 }
 
 struct LogCandidate { BYTE* dest; BYTE* job; float free; };
@@ -766,7 +720,7 @@ static const char* ExtendLogistics(BYTE* world, BYTE* truck, BYTE* office)
     if (newLoad > 1.0f) newLoad = 1.0f;
     float unitCap = UnitCapacity(truck, res);
     rec0 = Record(truck, 0);
-    // The dispatch registered the trip already (FUN_140429a80 into +0x9D0):
+    // The dispatch registered the trip already (FUN_14044dd60 into +0x9D0):
     // the source gives out the bigger load, each destination its share.
     AddReserved(source, B_RESERVED_B, res, -unitCap * (newLoad - load));
     Set<float>(rec0, REC_LOAD, newLoad);
@@ -829,41 +783,71 @@ static BYTE* FindUnique(const short* sig, size_t n)
     return hits == 1 ? found : 0;
 }
 
-// Every `call rel32` in .text to target.
-static int CallsTo(BYTE* target, BYTE** out, int cap)
-{
-    int n = 0;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(g_exeBase + ((IMAGE_DOS_HEADER*)g_exeBase)->e_lfanew);
-    IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nt);
-    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++s) {
-        if (memcmp(s->Name, ".text", 5) != 0) continue;
-        BYTE* p   = g_exeBase + s->VirtualAddress;
-        BYTE* end = p + s->Misc.VirtualSize - 5;
-        for (; p <= end; ++p)
-            if (p[0] == 0xE8 && p + 5 + *(INT32*)(p + 1) == target) { if (n < cap) out[n] = p; ++n; }
-    }
-    return n;
-}
+// Verified callers in the Steam x64 1.2.0.9 executable.
+static constexpr unsigned dispatchCalls[]{0x16138f, 0x161b9b, 0x1f3bb3};
+static constexpr unsigned transitCalls[]{0x16ca59};
+static constexpr unsigned logisticsCalls[]{0x1fff7d, 0x1fffc8};
+static constexpr unsigned registerACalls[]{0x15496e};
+static constexpr unsigned registerBCalls[]{0x154ace};
 
-static INT32 Rel(BYTE* target, BYTE* next) { return (INT32)(target - next); }
+struct CallPatch {
+    BYTE* site;
+    BYTE* target;
+    INT32 replacement;
+    DWORD protection;
+};
+
+template<size_t Count>
+static void Prepare(CallPatch* patches, const unsigned (&sites)[Count], BYTE* target, BYTE* stub)
+{
+    for (size_t i = 0; i < Count; ++i) {
+        BYTE* site = g_exeBase + sites[i];
+        patches[i] = {site, target, static_cast<INT32>(stub - (site + 5)), 0};
+    }
+}
 
 // jmp [rip+0]; dq fn
 static void WriteJump(BYTE* stub, void* fn)
 {
-    stub[0] = 0xFF; stub[1] = 0x25; *(INT32*)(stub + 2) = 0;
-    *(void**)(stub + 6) = fn;
+    stub[0] = 0xFF;
+    stub[1] = 0x25;
+    Set<INT32>(stub, 2, 0);
+    Set<void*>(stub, 6, fn);
+    FlushInstructionCache(GetCurrentProcess(), stub, 14);
 }
 
-static void Redirect(BYTE* const* sites, int n, BYTE* stub)
+template<size_t Count>
+static bool Redirect(CallPatch (&patches)[Count])
 {
-    for (int i = 0; i < n; ++i) {
-        DWORD old;
-        VirtualProtect(sites[i], 5, PAGE_EXECUTE_READWRITE, &old);
-        *(INT32*)(sites[i] + 1) = Rel(stub, sites[i] + 5);
-        VirtualProtect(sites[i], 5, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), sites[i], 5);
+    for (const auto& patch : patches) {
+        if (patch.site[0] != 0xE8 || patch.site + 5 + Get<INT32>(patch.site, 1) != patch.target) {
+            Logf("EfficientLogistics  call +%06llX no longer points to its stock target",
+                 static_cast<unsigned long long>(patch.site - g_exeBase));
+            return false;
+        }
     }
+    size_t writable = 0;
+    while (writable < Count) {
+        auto& patch = patches[writable];
+        if (!VirtualProtect(patch.site, 5, PAGE_EXECUTE_READWRITE, &patch.protection)) break;
+        ++writable;
+    }
+    const bool ready = writable == Count;
+    if (ready) {
+        for (const auto& patch : patches) {
+            Set<INT32>(patch.site, 1, patch.replacement);
+            FlushInstructionCache(GetCurrentProcess(), patch.site, 5);
+        }
+    }
+    while (writable) {
+        const auto& patch = patches[--writable];
+        DWORD ignored;
+        VirtualProtect(patch.site, 5, patch.protection, &ignored);
+    }
+    return ready;
 }
+
+extern "C" __declspec(dllexport) const char TsmPluginTargetVersion[] = "0.4.6";
 
 extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion(void)
 {
@@ -883,7 +867,7 @@ static float ConfigFloat(const char* key, float fallback, float lo, float hi)
 extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPluginInfo* info)
 {
     TsmBind(host);
-    info->name    = "efficientlogistics";
+    info->name    = "Efficient Logistics";
     info->version = CL_VERSION;
 
     if (!H->configInt(CL_INI, "efficientlogistics", "enabled", 1)) {
@@ -893,6 +877,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     cfg.maxExtra = H->configInt(CL_INI, "efficientlogistics", "max_extra_sites", 3);
     if (cfg.maxExtra < 0) cfg.maxExtra = 0;
     if (cfg.maxExtra > MAX_EXTRA) cfg.maxExtra = MAX_EXTRA;
+    if (cfg.maxExtra == 0) return 1;
     cfg.maxDistance = (float)H->configInt(CL_INI, "efficientlogistics", "max_distance_m", 0);
     cfg.minExtra    = ConfigFloat("min_extra_t", 0.1f, 0.01f, 100.0f);
     cfg.log         = H->configInt(CL_INI, "efficientlogistics", "log", 0);
@@ -907,6 +892,13 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
 
 extern "C" __declspec(dllexport) int TsmPluginStart(void)
 {
+    // The signatures identify code, but the object layouts are specific to this build.
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_exeBase);
+    const auto* image = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_exeBase + dos->e_lfanew);
+    if (image->FileHeader.TimeDateStamp != 0x6b05a574 || image->OptionalHeader.SizeOfImage != 0xae9000) {
+        Logf("EfficientLogistics  only supports the Steam x64 build of 1.2.0.9");
+        return 1;
+    }
     // Everything is found and counted before a byte is patched.
     BYTE* dispatch = FindUnique(SIG(SIG_DISPATCH));
     BYTE* transit  = FindUnique(SIG(SIG_TRANSIT));
@@ -920,14 +912,6 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
              discard ? "" : " discard");
         return 1;
     }
-    BYTE* dispatchCalls[8];
-    BYTE* transitCalls[8];
-    int nd = CallsTo(dispatch, dispatchCalls, 8), nt = CallsTo(transit, transitCalls, 8);
-    if (nd != DISPATCH_CALLS || nt != TRANSIT_CALLS) {
-        Logf("EfficientLogistics  dispatch called %d times (%d expected), transit %d (%d expected) - nothing hooked",
-             nd, DISPATCH_CALLS, nt, TRANSIT_CALLS);
-        return 1;
-    }
     BYTE* page = AllocNear(dispatch, 0x1000);
     if (!page) { Logf("EfficientLogistics  no memory next to the game - nothing hooked"); return 1; }
 
@@ -937,6 +921,16 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
     g_capacity   = (FnCapacity)capacity;
     g_insertStop = (FnInsertStop)insert;
     g_discard    = (FnDiscard)discard;
+    WriteJump(page + 0x00, (void*)HookDispatch);
+    WriteJump(page + 0x20, (void*)HookTransit);
+    CallPatch construction[DISPATCH_CALLS + TRANSIT_CALLS];
+    Prepare(construction, dispatchCalls, dispatch, page + 0x00);
+    Prepare(construction + DISPATCH_CALLS, transitCalls, transit, page + 0x20);
+    if (!Redirect(construction)) {
+        Logf("EfficientLogistics  construction hooks refused");
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 1;
+    }
     if (cfg.traceOthers) {
         static const BYTE expect[16] = { 0x48,0x89,0x54,0x24,0x10, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57 };
         void* tramp = 0;
@@ -953,14 +947,8 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
         BYTE* ra  = FindUnique(SIG(SIG_REGISTER_A));
         BYTE* rb  = FindUnique(SIG(SIG_REGISTER_B));
         BYTE* cs  = FindUnique(SIG(SIG_COPY_SETTINGS));
-        BYTE* ldCalls[8];
-        BYTE* raCalls[8];
-        BYTE* rbCalls[8];
-        int nl = ld ? CallsTo(ld, ldCalls, 8) : 0;
-        int na = ra ? CallsTo(ra, raCalls, 8) : 0;
-        int nb = rb ? CallsTo(rb, rbCalls, 8) : 0;
-        if (!ld || !acc || !upd || !ra || !rb || !cs || nl != LOG_DISPATCH_CALLS || na != REGISTER_CALLS || nb != REGISTER_CALLS) {
-            Logf("EfficientLogistics  [logistics] not as expected (dispatch %d calls, register %d / %d) - logistics off", nl, na, nb);
+        if (!ld || !acc || !upd || !ra || !rb || !cs) {
+            Logf("EfficientLogistics  distribution anchors differ; distribution left disabled");
         } else {
             g_logDispatch = (FnLogDispatch)ld;
             g_accept      = (FnAccept)acc;
@@ -971,29 +959,17 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
             WriteJump(page + 0x40, (void*)HookLogDispatch);
             WriteJump(page + 0x60, (void*)HookRegisterA);
             WriteJump(page + 0x80, (void*)HookRegisterB);
-            Redirect(ldCalls, nl, page + 0x40);
-            Redirect(raCalls, na, page + 0x60);
-            Redirect(rbCalls, nb, page + 0x80);
-            BYTE* fr = FindUnique(SIG(SIG_FREE_ROOM));
-            BYTE* frCalls[8];
-            int nf = fr ? CallsTo(fr, frCalls, 8) : 0;
-            if (nf == FREE_ROOM_CALLS) {
-                g_freeRoom = (FnFreeRoom)fr;
-                WriteJump(page + 0xA0, (void*)HookFreeRoom);
-                Redirect(frCalls, nf, page + 0xA0);
-            } else Logf("EfficientLogistics  [logistics] top-up at the source not found (%d calls) - left as it is", nf);
-            Logf("EfficientLogistics  [logistics] dispatch +%06llX (%d calls), register +%06llX / +%06llX, top-up %s: hooked",
-                 (unsigned long long)(ld - g_exeBase), nl, (unsigned long long)(ra - g_exeBase),
-                 (unsigned long long)(rb - g_exeBase), g_freeRoom ? "yes" : "no");
+            CallPatch distribution[LOG_DISPATCH_CALLS + 2 * REGISTER_CALLS];
+            Prepare(distribution, logisticsCalls, ld, page + 0x40);
+            Prepare(distribution + LOG_DISPATCH_CALLS, registerACalls, ra, page + 0x60);
+            Prepare(distribution + LOG_DISPATCH_CALLS + REGISTER_CALLS, registerBCalls, rb, page + 0x80);
+            Logf("EfficientLogistics  [logistics] dispatch +%06llX, register +%06llX / +%06llX: %s",
+                 (unsigned long long)(ld - g_exeBase), (unsigned long long)(ra - g_exeBase),
+                 (unsigned long long)(rb - g_exeBase), Redirect(distribution) ? "hooked" : "refused");
         }
     }
-    WriteJump(page + 0x00, (void*)HookDispatch);
-    WriteJump(page + 0x20, (void*)HookTransit);
-    Redirect(dispatchCalls, nd, page + 0x00);
-    Redirect(transitCalls, nt, page + 0x20);
-    Logf("EfficientLogistics  dispatch +%06llX (%d calls), transit +%06llX (%d call), need +%06llX, capacity +%06llX, "
-         "insert stop +%06llX: hooked",
-         (unsigned long long)(dispatch - g_exeBase), nd, (unsigned long long)(transit - g_exeBase), nt,
+    Logf("EfficientLogistics  dispatch +%06llX, transit +%06llX, need +%06llX, capacity +%06llX, insert stop +%06llX: hooked",
+         (unsigned long long)(dispatch - g_exeBase), (unsigned long long)(transit - g_exeBase),
          (unsigned long long)(need - g_exeBase), (unsigned long long)(capacity - g_exeBase),
          (unsigned long long)(insert - g_exeBase));
     return 0;

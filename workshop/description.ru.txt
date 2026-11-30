@@ -1,0 +1,9 @@
+Порт мода Efficient Logistics от Fantic для Workers & Resources: Soviet Republic 1.2.0.9 и TesmioLoader 0.4.6.
+
+Грузовики строительных контор могут развозить один материал по нескольким стройкам за рейс. Автомобильные распределительные офисы могут добавлять подходящие пункты назначения для того же груза. Число дополнительных остановок настраивается в INI.
+
+Установите TesmioLoader, запустите игру через TesmioLauncher и включите efficientlogistics_tesmio. Отключите прежнюю версию Efficient Logistics. Настройки храните в tesmioloader/user_config/efficientlogistics_tesmio.ini.
+
+[url=https://github.com/MangoTCF/WRSR-EfficientLogistics]Исходный код и настройки[/url]
+[url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Оригинальный мод от Fantic[/url]
+[url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
