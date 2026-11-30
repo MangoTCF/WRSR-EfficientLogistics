@@ -1,0 +1,138 @@
+#include "../src/efficientlogistics.cpp"
+
+#include <cassert>
+#include <cstdio>
+
+namespace {
+BYTE world[W_SPECIAL + sizeof(void*)];
+BYTE vehicle[V_TYPE + sizeof(void*)];
+BYTE vehicleType[T_CAPACITY + sizeof(float)];
+BYTE resource[R_UNIT + 3 * 0x20];
+BYTE source[B_RESERVED_B + 24];
+BYTE first[B_RESERVED_B + 24];
+BYTE second[B_RESERVED_B + 24];
+BYTE office[B_OFFICE_SITES + 24];
+BYTE officeType[0x370];
+
+BYTE* stops[8];
+BYTE recordStorage[sizeof(stops) / sizeof(*stops) * REC_SIZE];
+
+template<class T, size_t Capacity>
+void setVector(BYTE* object, size_t offset, T (&storage)[Capacity], size_t count)
+{
+    assert(count <= Capacity);
+    Set<T*>(object, offset, storage);
+    Set<T*>(object, offset + 8, storage + count);
+    Set<T*>(object, offset + 16, storage + Capacity);
+}
+
+void setupTruck()
+{
+    memset(recordStorage, 0, sizeof(recordStorage));
+    stops[0] = source;
+    stops[1] = first;
+    stops[2] = office;
+    setVector(vehicle, V_STOPS, stops, 3);
+    setVector(vehicle, V_RECORDS, recordStorage, 3 * REC_SIZE);
+    Set<BYTE*>(vehicle, V_TYPE, vehicleType);
+    Set<float>(recordStorage, REC_LOAD, 0.25f);
+}
+
+bool nearlyEqual(float actual, float expected) { return fabsf(actual - expected) < 0.002f; }
+
+char insertStop(BYTE* truck, BYTE* building, int after, char)
+{
+    const size_t length = Count(truck, V_STOPS, sizeof(void*));
+    const size_t index = static_cast<size_t>(after) + 1;
+    assert(length < sizeof(stops) / sizeof(*stops) && index <= length);
+    memmove(stops + index + 1, stops + index, (length - index) * sizeof(void*));
+    stops[index] = building;
+    memmove(Record(truck, index + 1), Record(truck, index), (length - index) * REC_SIZE);
+    memset(Record(truck, index), 0, REC_SIZE);
+    setVector(truck, V_STOPS, stops, length + 1);
+    setVector(truck, V_RECORDS, recordStorage, (length + 1) * REC_SIZE);
+    return 1;
+}
+
+void checkRoute(float load)
+{
+    assert(Count(vehicle, V_STOPS, sizeof(void*)) == 4);
+    assert(Stop(vehicle, 0) == source && Stop(vehicle, 1) == first);
+    assert(Stop(vehicle, 2) == second && Stop(vehicle, 3) == office);
+    assert(Record(vehicle, 2)[REC_UNLOAD_ON] == 1 && nearlyEqual(Get<float>(Record(vehicle, 0), REC_LOAD), load));
+}
+
+void construction()
+{
+    setupTruck();
+    BYTE job[0x40]{};
+    Set<BYTE*>(job, J_TRUCK, vehicle);
+    Set<BYTE*>(job, J_SITE, first);
+    Set<BYTE*>(job, J_SOURCE, source);
+    Set<BYTE*>(job, J_RESOURCE, resource);
+    BYTE* work[] = {first, second};
+    setVector(office, B_OFFICE_SITES, work, 2);
+    g_need = [](BYTE*, BYTE* site, BYTE*, char, float*) { return site == second ? 7.0f : 0.0f; };
+    g_transit = [](BYTE*, BYTE*, BYTE*, BYTE*, char) { return 20.0f; };
+    assert(Extend(world, job, office) == nullptr);
+    checkRoute(12.0f / 20.0f);
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, first, 0), 5.0f));
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, second, 0), 7.0f));
+}
+
+struct Cargo {
+    BYTE* resource;
+    float amount;
+    float spare;
+};
+static_assert(sizeof(Cargo) == 16);
+
+void distribution()
+{
+    setupTruck();
+    Set<BYTE*>(office, 0x318, officeType);
+    Set<int>(officeType, 0x368, TYPE_SUPPLY_BASE);
+    Set<int>(vehicleType, T_CLASS, 1);
+    Set<float>(vehicleType, T_CAPACITY, 20.0f);
+    Set<float>(resource, R_UNIT + 0x20, 1.0f);
+    BYTE job[0x80]{};
+    Set<BYTE*>(job, LJ_RESOURCE, resource);
+    Set<BYTE*>(job, LJ_SOURCE, source);
+    Set<BYTE*>(job, LJ_DEST, second);
+    Set<double>(job, LJ_ROOM, 7.05);
+    setVector(office, B_JOBS, job, sizeof(job));
+    Cargo filter[] = {{resource, 0.0f, 0.0f}};
+    setVector(Record(vehicle, 0), REC_FILTER, filter, 1);
+    setVector(Record(vehicle, 1), 0xD0, filter, 1);
+    Record(vehicle, 0)[REC_LOAD_ON] = 1;
+    Record(vehicle, 1)[REC_UNLOAD_ON] = 1;
+    Cargo sourceReserve[] = {{resource, -5.0f, 0.0f}};
+    Cargo firstReserve[] = {{resource, 20.0f, 0.0f}};
+    Cargo secondReserve[] = {{resource, 0.0f, 0.0f}};
+    setVector(source, B_RESERVED_B, sourceReserve, 1);
+    setVector(first, B_RESERVED_B, firstReserve, 1);
+    setVector(second, B_RESERVED_B, secondReserve, 1);
+    g_accept = [](BYTE*, BYTE*, BYTE*, BYTE*) -> char { return 1; };
+    g_jobUpdate = [](BYTE*, BYTE*, BYTE*) {};
+    assert(ExtendLogistics(world, vehicle, office) == nullptr);
+    checkRoute(12.0f / 20.0f);
+    assert(nearlyEqual(sourceReserve[0].amount, -12.0f));
+    assert(nearlyEqual(firstReserve[0].amount, 5.0f));
+    assert(nearlyEqual(secondReserve[0].amount, 7.0f));
+}
+}
+
+int main()
+{
+    TsmHost host{};
+    host.readablePtr = [](const void* pointer, size_t) -> int { return pointer != nullptr; };
+    TsmBind(&host);
+    cfg.maxExtra = 3;
+    cfg.minExtra = 0.1f;
+    g_capacity = [](BYTE*, BYTE*, char, char) { return 20.0f; };
+    g_insertStop = insertStop;
+    construction();
+    distribution();
+    DeleteCriticalSection(&g_lock);
+    std::puts("Construction and road distribution route fixtures passed.");
+}
