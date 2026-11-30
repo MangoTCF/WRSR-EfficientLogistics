@@ -11,6 +11,7 @@ A port of Fantic's Efficient Logistics to the 64-bit Steam build of Workers & Re
 - [Original mod by Fantic](https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097)
 - [Upstream source](https://github.com/pautov-ya/WRSR-EfficientLogistics)
 - [TesmioLoader installation guide](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177)
+- [Changelog](CHANGELOG.md)
 
 ## Install
 

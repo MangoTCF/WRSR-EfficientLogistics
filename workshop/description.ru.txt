@@ -1,9 +1,14 @@
 Порт мода Efficient Logistics от Fantic для Workers & Resources: Soviet Republic 1.2.0.9 и TesmioLoader 0.4.6.
 
-Грузовики строительных контор могут развозить один материал по нескольким стройкам за рейс. Автомобильные распределительные офисы могут добавлять подходящие пункты назначения для того же груза. Число дополнительных остановок настраивается в INI.
+[h2]Новое в 1.2.0 — смешанные грузы[/h2]
+
+Крытые и бортовые грузовики распределительных офисов могут забрать несколько совместимых видов груза в одном месте и развезти их по одному или нескольким адресам. Например, крытый грузовик привезёт на склад продукты, одежду и электронику за один рейс. Смешанные грузы включены по умолчанию. Чтобы отключить их для новых рейсов, установите mixed_cargo = 0.
+
+Грузовики строительных контор могут развозить один материал по нескольким стройкам за рейс. Число дополнительных остановок настраивается в INI.
 
 Установите TesmioLoader, запустите игру через TesmioLauncher и включите efficientlogistics_tesmio. Отключите прежнюю версию Efficient Logistics. Настройки храните в tesmioloader/user_config/efficientlogistics_tesmio.ini.
 
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics]Исходный код и настройки[/url]
+[url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.2.0-tesmio]Скачать и посмотреть список изменений[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Оригинальный мод от Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]

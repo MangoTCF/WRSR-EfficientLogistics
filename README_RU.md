@@ -13,4 +13,5 @@
 - [Исходный проект](https://github.com/pautov-ya/WRSR-EfficientLogistics)
 - [Установка TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177&l=russian)
 - [Сборка и таблица настроек](README.md#settings)
+- [Список изменений](CHANGELOG.md#по-русски)
 - [Лицензия GPL-3.0](LICENSE)

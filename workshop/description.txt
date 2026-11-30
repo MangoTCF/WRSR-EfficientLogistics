@@ -1,10 +1,15 @@
 A port of Fantic's Efficient Logistics for Workers & Resources: Soviet Republic 1.2.0.9 and TesmioLoader 0.4.6.
 
-Construction office trucks can deliver one material to several worksites in one trip. Road distribution office trucks can add eligible destinations for the same cargo. The INI controls how many extra stops to add.
+[h2]New in 1.2.0: Mixed cargo[/h2]
+
+Covered and open-hull trucks at road distribution offices can use spare capacity to pick up several compatible resources at one stop and deliver them to one or more destinations. A covered truck can bring food, clothes and electronics to a warehouse in one trip. Mixed cargo is on by default. Set mixed_cargo = 0 to turn it off for new trips.
+
+Construction office trucks can deliver one material to several worksites in one trip. The INI controls how many extra stops to add.
 
 Install TesmioLoader, start the game through TesmioLauncher, and enable efficientlogistics_tesmio. Disable the old version of Efficient Logistics. Keep your settings in tesmioloader/user_config/efficientlogistics_tesmio.ini.
 
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics]Source and configuration[/url]
+[url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.2.0-tesmio]Downloads and changelog[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Original mod by Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
 
@@ -12,10 +17,15 @@ Install TesmioLoader, start the game through TesmioLauncher, and enable efficien
 
 Порт мода Efficient Logistics от Fantic для Workers & Resources: Soviet Republic 1.2.0.9 и TesmioLoader 0.4.6.
 
-Грузовики строительных контор могут развозить один материал по нескольким стройкам за рейс. Автомобильные распределительные офисы могут добавлять подходящие пункты назначения для того же груза. Число дополнительных остановок настраивается в INI.
+[h3]Новое в 1.2.0 — смешанные грузы[/h3]
+
+Крытые и бортовые грузовики распределительных офисов могут забрать несколько совместимых видов груза в одном месте и развезти их по одному или нескольким адресам. Например, крытый грузовик привезёт на склад продукты, одежду и электронику за один рейс. Смешанные грузы включены по умолчанию. Чтобы отключить их для новых рейсов, установите mixed_cargo = 0.
+
+Грузовики строительных контор могут развозить один материал по нескольким стройкам за рейс. Число дополнительных остановок настраивается в INI.
 
 Установите TesmioLoader, запустите игру через TesmioLauncher и включите efficientlogistics_tesmio. Отключите прежнюю версию Efficient Logistics. Настройки храните в tesmioloader/user_config/efficientlogistics_tesmio.ini.
 
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics]Исходный код и настройки[/url]
+[url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.2.0-tesmio]Скачать и посмотреть список изменений[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Оригинальный мод от Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
