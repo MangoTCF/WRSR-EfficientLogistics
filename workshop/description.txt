@@ -12,6 +12,7 @@ Install TesmioLoader, start the game through TesmioLauncher, and enable efficien
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.3.0-tesmio]Downloads and changelog[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Original mod by Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
+Compatible with [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3851990205]Republic UI[/url] and the stock interface.
 
 [h2]Описание на русском[/h2]
 
@@ -29,3 +30,4 @@ Install TesmioLoader, start the game through TesmioLauncher, and enable efficien
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.3.0-tesmio]Скачать и посмотреть список изменений[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Оригинальный мод от Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
+Совместим с [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3851990205]Republic UI[/url] и стандартным интерфейсом игры.

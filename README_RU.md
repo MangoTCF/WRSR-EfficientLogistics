@@ -15,3 +15,5 @@
 - [Сборка и таблица настроек](README.md#settings)
 - [Список изменений](CHANGELOG.md#по-русски)
 - [Лицензия GPL-3.0](LICENSE)
+
+Совместим с [Republic UI](https://steamcommunity.com/sharedfiles/filedetails/?id=3851990205&l=russian) и стандартным интерфейсом игры.

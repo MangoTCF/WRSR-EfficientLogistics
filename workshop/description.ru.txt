@@ -12,3 +12,4 @@
 [url=https://github.com/MangoTCF/WRSR-EfficientLogistics/releases/tag/v1.3.0-tesmio]Скачать и посмотреть список изменений[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3825558097]Оригинальный мод от Fantic[/url]
 [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177]TesmioLoader[/url]
+Совместим с [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3851990205]Republic UI[/url] и стандартным интерфейсом игры.
