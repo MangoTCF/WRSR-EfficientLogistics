@@ -226,6 +226,119 @@ void mixedDistribution()
     assert(nearlyEqual(firstReserve[1].amount, 3.0f));
     assert(nearlyEqual(secondReserve[0].amount, 4.0f));
 }
+
+BYTE constructionSteel[sizeof(resource)];
+BYTE* steelSource;
+BYTE* steelSite;
+
+void mixedConstruction()
+{
+    for (BYTE* plannedSite : {first, second}) {
+        setupTruck();
+        Set<int>(officeType, 0x368, TYPE_CONSTRUCTION_OFFICE);
+        Set<BYTE*>(office, 0x318, officeType);
+        Set<BYTE*>(vehicle, V_OFFICE, office);
+        Set(vehicle, V_STOP_INDEX, 0);
+        Set<float>(vehicleType, T_CAPACITY, 17.0f);
+        Set<float>(resource, R_UNIT + 0x20, 0.9f);
+        Set<float>(constructionSteel, R_UNIT + 0x20, 1.0f);
+        Set<float>(Record(vehicle, 0), REC_LOAD, 3.497f / 15.3f);
+
+        CargoFilter pickup[2]{{resource, 0, 0}};
+        CargoFilter delivery[2]{{resource, 0, 0}};
+        Cargo cargo[]{{resource, 0, 1}, {constructionSteel, 0, 1}};
+        setVector(vehicle, V_CARGO, cargo, 2);
+        setVector(Record(vehicle, 0), REC_FILTER, pickup, 1);
+        setVector(Record(vehicle, 1), REC_UNLOAD_FILTER, delivery, 1);
+        Record(vehicle, 0)[REC_LOAD_ON] = 1;
+        Record(vehicle, 1)[REC_UNLOAD_ON] = 1;
+        BYTE* work[]{first, second};
+        setVector(office, B_OFFICE_SITES, work, 2);
+        BYTE job[0x40]{};
+        Set<BYTE*>(job, J_TRUCK, vehicle);
+        Set<BYTE*>(job, J_SITE, first);
+        Set<BYTE*>(job, J_SOURCE, source);
+        Set<BYTE*>(job, J_RESOURCE, resource);
+        steelSite = plannedSite;
+        steelSource = second;
+        g_constructionSource = [](BYTE*, BYTE* res, BYTE*, char) { return res == constructionSteel ? steelSource : source; };
+        g_constructionStock = [](BYTE*, BYTE*, BYTE*, float) -> char { return 1; };
+        g_need = [](BYTE*, BYTE* site, BYTE* res, char, float*) {
+            return res == constructionSteel && site == steelSite ? 10.729f : 0.0f;
+        };
+        g_reserveFilter = [](BYTE* v, size_t n) {
+            assert((size_t)(Ptr(v, 16) - Ptr(v, 8)) >= n * sizeof(CargoFilter));
+        };
+        g_insertStop = insertStop;
+        assert(!ExtendConstructionMixed(world, vehicle, office, resource, Get<float>(Record(vehicle, 0), REC_LOAD)));
+        steelSource = source;
+        g_constructionStock = [](BYTE*, BYTE*, BYTE*, float) -> char { return 0; };
+        assert(!ExtendConstructionMixed(world, vehicle, office, resource, Get<float>(Record(vehicle, 0), REC_LOAD)));
+        assert(Count(vehicle, V_STOPS, 8) == 3 && pickup[0].tag == 0 && delivery[0].tag == 0);
+        g_constructionStock = [](BYTE*, BYTE*, BYTE*, float) -> char { return 1; };
+        static CargoFilter addedDelivery[1];
+        g_insertStop = [](BYTE* truck, BYTE* site, int after, char raw) {
+            const char result = insertStop(truck, site, after, raw);
+            setVector(Record(truck, after + 1), REC_UNLOAD_FILTER, addedDelivery, 0);
+            return result;
+        };
+        assert(Extend(world, job, office) == nullptr);
+        assert(ConstructionManifest(vehicle) == Record(vehicle, 0));
+        assert(nearlyEqual(pickup[0].amount, 3.697f));
+        assert(nearlyEqual(pickup[1].amount, 10.929f));
+        assert(nearlyEqual(HookTransit(world, resource, vehicle, first, 0), 3.497f));
+        assert(nearlyEqual(HookTransit(world, constructionSteel, vehicle, plannedSite, 0), 10.729f));
+        assert(HookTransit(world, constructionSteel, vehicle, plannedSite == first ? second : first, 0) == 0);
+        assert(Count(vehicle, V_STOPS, 8) == (plannedSite == first ? 3 : 4));
+        pickup[1].amount = -pickup[1].amount;
+        cargo[0].amount = 3.697f;
+        cargo[1].amount = 5.0f;
+        assert(nearlyEqual(HookTransit(world, constructionSteel, vehicle, plannedSite, 0), 5.0f));
+
+        g_world = world;
+        // The first site can finish another way while a truck is en route.
+        g_need = [](BYTE*, BYTE*, BYTE* res, char, float*) {
+            return steelSite == second && res == resource ? 0.0f : 20.0f;
+        };
+        cfg.clearRest = 1;
+        g_discard = [](BYTE* truck, char) {
+            for (size_t i = 0; i < Count(truck, V_CARGO, sizeof(Cargo)); ++i)
+                Set(Item(truck, V_CARGO, sizeof(Cargo), i), 8, 0.0f);
+        };
+        g_transfer = [](BYTE* truck, BYTE*, BYTE*, char, char, char, char, char) -> char {
+            const auto stop = Get<int>(truck, V_STOP_INDEX);
+            const auto* rec = Record(truck, stop);
+            assert(Count(rec, REC_UNLOAD_FILTER, sizeof(CargoFilter)) == 1);
+            const auto filter = ReadFilter(rec, REC_UNLOAD_FILTER, 0);
+            assert(Get<int>(truck, V_TRANSFER_PHASE) == 0);
+            for (size_t i = 0; i < Count(truck, V_CARGO, sizeof(Cargo)); ++i) {
+                BYTE* item = Item(truck, V_CARGO, sizeof(Cargo), i);
+                if (Ptr(item, 0) == filter.resource) Set(item, 8, 0.0f);
+            }
+            Set(truck, V_TRANSFER_PHASE, 2);
+            return 1;
+        };
+        Set<BYTE*>(vehicle, V_SERVICE, first);
+        Set(vehicle, V_STOP_INDEX, 1);
+        Set(vehicle, V_TRANSFER_PHASE, 0);
+        assert(!HookTransfer(vehicle, nullptr, nullptr, 0, 0, 0, 0, 0));
+        assert(nearlyEqual(cargo[0].amount, plannedSite == first ? 0.0f : 3.697f));
+        assert(nearlyEqual(cargo[1].amount, 5.0f));
+        assert(HookTransit(world, resource, vehicle, first, 0) == 0.0f);
+        if (plannedSite == second) {
+            assert(HookTransfer(vehicle, nullptr, nullptr, 0, 0, 0, 0, 0));
+            assert(nearlyEqual(cargo[1].amount, 5.0f));
+            Set<BYTE*>(vehicle, V_SERVICE, second);
+            Set(vehicle, V_STOP_INDEX, 2);
+            Set(vehicle, V_TRANSFER_PHASE, 0);
+        }
+        assert(!HookTransfer(vehicle, nullptr, nullptr, 0, 0, 0, 0, 0));
+        assert(cargo[1].amount == 0.0f);
+        assert(HookTransfer(vehicle, nullptr, nullptr, 0, 0, 0, 0, 0));
+        assert(CargoTotal(vehicle) == 0.0f);
+        assert(HookTransit(world, constructionSteel, vehicle, plannedSite, 0) == 0.0f);
+    }
+}
 }
 
 int main()
@@ -240,6 +353,8 @@ int main()
     construction();
     distribution();
     mixedDistribution();
+    cfg.margin = 0.2f;
+    mixedConstruction();
     DeleteCriticalSection(&g_lock);
     std::puts("Construction, road distribution and mixed-cargo route fixtures passed.");
 }

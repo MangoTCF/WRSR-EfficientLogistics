@@ -32,7 +32,7 @@
 #include <math.h>
 #include <unordered_map>
 
-#define CL_VERSION "1.2.0"
+#define CL_VERSION "1.3.0"
 #define CL_INI     "plugins\\efficientlogistics_tesmio.ini"
 
 // ---------------------------------------------------------------- signatures (1.2.0.9)
@@ -116,7 +116,7 @@ static const short SIG_COPY_SETTINGS[] = {  // FUN_1401fba40(half record, settin
 #define V_OFFICE     0x4F8   // building*: its workplace
 #define V_SERVICE    0x528   // building*: current loading/unloading target
 #define V_LOADED     0x560   // float: capacity fraction loaded at this stop
-#define V_TRANSFER_PHASE 0x594  // int: 1 loading, 2 transfer complete
+#define V_TRANSFER_PHASE 0x594  // int: 0 unloading, 1 loading, 2 transfer complete
 #define V_IDLE_TIME  0x598   // float: elapsed time without a transfer
 #define V_TYPE       0x1748
 // distribution office job (0x80 bytes, office+0xD58)
@@ -173,7 +173,7 @@ static struct {
     int   clearRest;        // throw away what is left after the last site
     int   traceOthers;      // log the stops other vehicles get (research)
     int   logistics;        // distribution office trips too
-    int   mixedCargo;       // combine resources on eligible distribution runs
+    int   mixedCargo;       // combine compatible resources from one pickup
     int   log;
 } cfg;
 
@@ -223,6 +223,9 @@ struct Plan {
 };
 
 static std::unordered_map<BYTE*, Plan> g_plans;     // by truck, under g_lock
+static bool ExtendConstructionMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* primary, float load);
+static BYTE* ConstructionManifest(const BYTE* truck);
+static float ConstructionTransit(const BYTE* truck, const BYTE* site, const BYTE* resource);
 
 // The truck still runs the trip the plan describes.
 static bool PlanValid(const BYTE* truck, const Plan& p)
@@ -267,6 +270,8 @@ static bool Finished(BYTE* truck, const Plan& p)
 // more than the share.
 static float HookTransit(BYTE* world, BYTE* res, BYTE* truck, BYTE* site, char flag)
 {
+    if (truck && site && !flag && ConstructionManifest(truck))
+        return ConstructionTransit(truck, site, res);
     float game = g_transit(world, res, truck, site, flag);
     if (!truck || !site || flag) return game;
     EnterCriticalSection(&g_lock);
@@ -346,6 +351,7 @@ static const char* Extend(BYTE* world, BYTE* job, BYTE* office)
     // to the last tonne then leaves its site short by that much.
     float room = cap - firstNeed - cfg.margin;
     if (room < cfg.minExtra) { SetLoad(truck, firstNeed, cap); Remember(truck, res, source, first, firstNeed); return "no room"; }
+    if (ExtendConstructionMixed(world, truck, office, res, load)) return nullptr;
 
     Candidate cand[64];
     int nc = 0;
@@ -530,6 +536,8 @@ typedef void (*FnReserveFilter)(BYTE* vector, size_t additional);
 typedef void (*FnRefreshLoad)(BYTE* truck);
 typedef char (*FnTransfer)(BYTE* truck, BYTE* target, BYTE* parent, char flags,
                            char a, char b, char c, char d);
+typedef BYTE* (*FnConstructionSource)(BYTE* world, BYTE* resource, BYTE* office, char check);
+typedef char (*FnConstructionStock)(BYTE* world, BYTE* resource, BYTE* source, float minimum);
 
 static FnLogDispatch g_logDispatch;
 static FnAccept      g_accept;
@@ -540,11 +548,16 @@ static FnCopySettings g_copySettings;
 static FnReserveFilter g_reserveFilter;
 static FnRefreshLoad g_refreshLoad;
 static FnTransfer g_transfer;
+static FnConstructionSource g_constructionSource;
+static FnConstructionStock g_constructionStock;
+static BYTE* g_world;
 static bool g_mixedHooks;
 
 static std::unordered_map<BYTE*, Plan> g_lplans;    // by truck, under g_lock
 
 #define TYPE_SUPPLY_BASE 0x2B
+#define TYPE_CONSTRUCTION_OFFICE 0x0C
+#define TYPE_CUSTOMS 0x14
 
 // The amount of res on board (the game takes the last entry).
 static float CargoOf(const BYTE* truck, const BYTE* res)
@@ -586,6 +599,7 @@ struct CargoFilter {
 };
 static_assert(sizeof(CargoFilter) == 16);
 static constexpr uint32_t mixedTag = 0x454c4d43;
+static constexpr uint32_t constructionTag = 0x454c434f;
 static constexpr size_t maxMixedCargo = 1 + MAX_EXTRA;
 
 static CargoFilter ReadFilter(const BYTE* rec, size_t off, size_t i)
@@ -606,14 +620,46 @@ static BYTE* MixedLoadRecord(const BYTE* truck)
     if (!Count(truck, V_RECORDS, REC_SIZE)) return nullptr;
     BYTE* rec = Record(truck, 0);
     const size_t count = Count(rec, REC_FILTER, sizeof(CargoFilter));
-    if (!rec[REC_LOAD_ON] || count < 2 || count > maxMixedCargo ||
-        ReadFilter(rec, REC_FILTER, 0).tag != mixedTag) return nullptr;
+    if (!rec[REC_LOAD_ON] || count < 2 || count > maxMixedCargo) return nullptr;
+    const uint32_t tag = ReadFilter(rec, REC_FILTER, 0).tag;
+    if (tag != mixedTag && tag != constructionTag) return nullptr;
     BYTE* office = Ptr(truck, V_OFFICE);
     const size_t stops = Count(truck, V_STOPS, 8);
     if (stops < 3 || stops > maxMixedCargo + 2 || Count(truck, V_RECORDS, REC_SIZE) != stops ||
         !Stop(truck, 0) || Stop(truck, stops - 1) != office ||
-        TypeId(office) != TYPE_SUPPLY_BASE) return nullptr;
+        TypeId(office) != (tag == constructionTag ? TYPE_CONSTRUCTION_OFFICE : TYPE_SUPPLY_BASE)) return nullptr;
     return rec;
+}
+
+static BYTE* ConstructionManifest(const BYTE* truck)
+{
+    BYTE* rec = MixedLoadRecord(truck);
+    return rec && ReadFilter(rec, REC_FILTER, 0).tag == constructionTag ? rec : nullptr;
+}
+
+static float ConstructionTransit(const BYTE* truck, const BYTE* site, const BYTE* resource)
+{
+    const auto at = std::max(0, Get<int>(truck, V_STOP_INDEX));
+    const size_t stops = Count(truck, V_STOPS, 8);
+    for (size_t stop = std::max(1, at); stop + 1 < stops; ++stop) {
+        if (Stop(truck, stop) != site) continue;
+        BYTE* rec = Record(truck, stop);
+        if (!rec[REC_UNLOAD_ON]) continue;
+        for (size_t i = 0, n = Count(rec, REC_UNLOAD_FILTER, sizeof(CargoFilter)); i < n; ++i) {
+            const auto entry = ReadFilter(rec, REC_UNLOAD_FILTER, i);
+            if (entry.resource != resource || entry.tag != constructionTag) continue;
+            if (!(entry.amount > 0.0f)) return 0.0f;
+            if (at == 0) {
+                BYTE* pickup = Record(truck, 0);
+                for (size_t j = 0, count = Count(pickup, REC_FILTER, sizeof(CargoFilter)); j < count; ++j) {
+                    const auto load = ReadFilter(pickup, REC_FILTER, j);
+                    if (load.resource == resource && load.amount > 0.0f) return entry.amount;
+                }
+            }
+            return std::min(entry.amount, CargoOf(truck, resource));
+        }
+    }
+    return 0.0f;
 }
 
 static void RegisterMixed(const BYTE* truck, const BYTE* rec, size_t list)
@@ -632,7 +678,9 @@ static void RegisterMixed(const BYTE* truck, const BYTE* rec, size_t list)
             BYTE* settings = Record(truck, stop);
             if (building && settings[REC_UNLOAD_ON] &&
                 FilterHas(settings, REC_UNLOAD_FILTER, load.resource)) {
-                AddReserved(building, list, load.resource, inbound);
+                const float reserved = load.tag == constructionTag ?
+                    ConstructionTransit(truck, building, load.resource) : inbound;
+                AddReserved(building, list, load.resource, reserved);
                 break;
             }
         }
@@ -645,12 +693,54 @@ static void HookRefreshLoad(BYTE* truck)
     if (!MixedLoadRecord(truck)) g_refreshLoad(truck);
 }
 
+static char UnloadConstruction(BYTE* truck, BYTE* rec, int stop, BYTE* target, BYTE* parent,
+                               char flags, char a, char b, char c, char d)
+{
+    BYTE* site = Stop(truck, stop);
+    BYTE* begin = Ptr(rec, REC_UNLOAD_FILTER);
+    BYTE* end = Ptr(rec, REC_UNLOAD_FILTER + 8);
+    for (BYTE* item = begin; item && item != end; item += sizeof(CargoFilter)) {
+        const auto entry = Get<CargoFilter>(item, 0);
+        if (entry.tag != constructionTag || !(entry.amount > 0.0f)) continue;
+        // The construction transfer may discard a small surplus. Check demand
+        // before calling it so it cannot clear cargo assigned to a later stop.
+        if (CargoOf(truck, entry.resource) > 0.001f &&
+            g_need(g_world, site, entry.resource, 0, nullptr) > 0.0f) {
+            Set(rec, REC_UNLOAD_FILTER, item);
+            Set(rec, REC_UNLOAD_FILTER + 8, item + sizeof(CargoFilter));
+            const char done = g_transfer(truck, target, parent, flags, a, b, c, d);
+            Set(rec, REC_UNLOAD_FILTER, begin);
+            Set(rec, REC_UNLOAD_FILTER + 8, end);
+            if (!done) return 0;
+        }
+        Set(item, 8, -entry.amount);
+        Set(truck, V_IDLE_TIME, 0.0f);
+        if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: unload of %s at %p complete, %.3f t left",
+                          truck, reinterpret_cast<const char*>(entry.resource), site, CargoOf(truck, entry.resource));
+        Set(truck, V_TRANSFER_PHASE, 0);
+        return 0;
+    }
+    if (cfg.clearRest && (size_t)stop + 2 == Count(truck, V_STOPS, 8) && CargoTotal(truck) > 0.0f)
+        g_discard(truck, 0);
+    Set(truck, V_TRANSFER_PHASE, 2);
+    return 1;
+}
+
 static char HookTransfer(BYTE* truck, BYTE* target, BYTE* parent, char flags,
                          char a, char b, char c, char d)
 {
-    BYTE* rec = Get<int>(truck, V_STOP_INDEX) == 0 ? MixedLoadRecord(truck) : nullptr;
-    if (!rec || Ptr(truck, V_SERVICE) != Stop(truck, 0))
+    const int stop = Get<int>(truck, V_STOP_INDEX);
+    BYTE* rec = MixedLoadRecord(truck);
+    if (!rec || stop < 0 || (size_t)stop + 1 >= Count(truck, V_STOPS, 8) ||
+        Ptr(truck, V_SERVICE) != Stop(truck, stop))
         return g_transfer(truck, target, parent, flags, a, b, c, d);
+    if (stop > 0) {
+        BYTE* delivery = Record(truck, stop);
+        if (ReadFilter(rec, REC_FILTER, 0).tag == constructionTag && delivery[REC_UNLOAD_ON] &&
+            Count(delivery, REC_UNLOAD_FILTER, sizeof(CargoFilter)))
+            return UnloadConstruction(truck, delivery, stop, target, parent, flags, a, b, c, d);
+        return g_transfer(truck, target, parent, flags, a, b, c, d);
+    }
 
     // Native transfer accepts one total load threshold per stop. Present one
     // resource at a time at the pickup, and cap that step by its remaining share.
@@ -784,14 +874,124 @@ static float AvailableForPickup(const BYTE* office, const BYTE* job)
                    Get<float>(settings, REC_LOAD) * Get<double>(job, LJ_STOCK_CAP));
 }
 
+static bool CanMixCargo(const BYTE* truck)
+{
+    const BYTE* type = Ptr(truck, V_TYPE);
+    if (!type) return false;
+    const int cls = Get<int>(type, T_CLASS);
+    return cfg.mixedCargo && g_mixedHooks && (cls == 0 || cls == 1) &&
+           Get<int>(truck, V_STOP_INDEX) == 0 && CargoTotal(truck) == 0.0f &&
+           !Ptr(truck, 0x398) && !Count(truck, 0x3A0, 8);
+}
+
+static bool ExtendConstructionMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* primary, float load)
+{
+    if (!CanMixCargo(truck) || !g_constructionSource || !g_constructionStock ||
+        TypeId(office) != TYPE_CONSTRUCTION_OFFICE) return false;
+    BYTE* source = Stop(truck, 0);
+    BYTE* first = Stop(truck, 1);
+    BYTE* pickup = Record(truck, 0);
+    BYTE* delivery = Record(truck, 1);
+    if (!pickup[REC_LOAD_ON] || !delivery[REC_UNLOAD_ON] ||
+        Count(pickup, REC_FILTER, sizeof(CargoFilter)) != 1 ||
+        Count(delivery, REC_UNLOAD_FILTER, sizeof(CargoFilter)) != 1 ||
+        !FilterHas(pickup, REC_FILTER, primary) || !FilterHas(delivery, REC_UNLOAD_FILTER, primary))
+        return false;
+    const float primaryCapacity = UnitCapacity(truck, primary);
+    if (!(primaryCapacity > 0.0f && load > 0.0f && load < 1.0f)) return false;
+
+    const float primaryNeed = load * primaryCapacity;
+    const float primaryLoad = std::min(primaryNeed + cfg.margin, primaryCapacity);
+    CargoFilter manifest[maxMixedCargo] = {{primary, primaryLoad, constructionTag}};
+    BYTE* stops[maxMixedCargo] = {first};
+    size_t stopCount = 1;
+    size_t count = 1;
+    float used = primaryLoad / primaryCapacity;
+    const bool customs = TypeId(source) == TYPE_CUSTOMS;
+    for (int extra = 0; extra < cfg.maxExtra; ++extra) {
+        BYTE* chosen = nullptr;
+        BYTE* chosenSite = nullptr;
+        size_t chosenStop = 0;
+        float chosenCapacity = 0.0f;
+        float chosenNeed = 0.0f;
+        float chosenLoad = 0.0f;
+        float bestDistance = INFINITY;
+        for (size_t i = 0, n = Count(truck, V_CARGO, sizeof(CargoFilter)); i < n; ++i) {
+            BYTE* res = Ptr(Item(truck, V_CARGO, sizeof(CargoFilter), i), 0);
+            if (!res || res == Ptr(world, W_WORKERS) || res == Ptr(world, W_SPECIAL)) continue;
+            auto* end = manifest + count;
+            if (std::find_if(manifest, end, [res](const CargoFilter& entry) {
+                return entry.resource == res;
+            }) != end) continue;
+            const float cap = UnitCapacity(truck, res);
+            const float room = cap * (1.0f - used);
+            if (!(room >= cfg.minExtra) || g_capacity(truck, res, 1, 0) <= 0.0f ||
+                g_constructionSource(world, res, office, 1) != source) continue;
+
+            const auto consider = [&](BYTE* site) {
+                if (!site || site == source || site == office ||
+                    (cfg.maxDistance > 0.0f && Distance(first, site) > cfg.maxDistance)) return;
+                const size_t index = std::find(stops, stops + stopCount, site) - stops;
+                const float distance = index < stopCount ? -1.0f : Distance(stops[stopCount - 1], site);
+                if (distance >= bestDistance) return;
+                const float need = g_need(world, site, res, 1, nullptr);
+                const float amount = std::min(need, room);
+                if (!(amount >= cfg.minExtra)) return;
+                const float pickupAmount = std::min(amount + cfg.margin, room);
+                if (!customs && !g_constructionStock(world, res, source, pickupAmount)) return;
+                chosen = res;
+                chosenSite = site;
+                chosenStop = index;
+                chosenCapacity = cap;
+                chosenNeed = amount;
+                chosenLoad = pickupAmount;
+                bestDistance = distance;
+            };
+            consider(first);
+            for (size_t j = 0, sites = Count(office, B_OFFICE_SITES, 8); j < sites; ++j)
+                consider(Ptr(Item(office, B_OFFICE_SITES, 8, j), 0));
+        }
+        if (!chosen) break;
+
+        if (chosenStop == stopCount) {
+            const size_t before = Count(truck, V_STOPS, 8);
+            g_insertStop(truck, chosenSite, (int)stopCount, 1);
+            if (Count(truck, V_STOPS, 8) != before + 1 ||
+                Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
+                Stop(truck, stopCount + 1) != chosenSite) break;
+            BYTE* added = Record(truck, stopCount + 1);
+            added[REC_LOAD_ON] = 0;
+            added[REC_UNLOAD_ON] = 1;
+            Set(added, REC_UNLOAD, 1.0f);
+            Set(added, REC_UNLOAD_FILTER + 8, Ptr(added, REC_UNLOAD_FILTER));
+            stops[stopCount++] = chosenSite;
+        }
+        delivery = Record(truck, chosenStop + 1);
+        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
+        AppendFilter(delivery, REC_UNLOAD_FILTER, {chosen, chosenNeed, constructionTag});
+        manifest[count++] = {chosen, chosenLoad, constructionTag};
+        used += chosenLoad / chosenCapacity;
+    }
+    if (count == 1) return false;
+
+    Set(Item(Record(truck, 1), REC_UNLOAD_FILTER, sizeof(CargoFilter), 0), 0,
+        CargoFilter{primary, primaryNeed, constructionTag});
+    pickup = Record(truck, 0);
+    g_reserveFilter(pickup + REC_FILTER, count - 1);
+    Set(pickup, REC_FILTER + 8, Ptr(pickup, REC_FILTER));
+    for (size_t i = 0; i < count; ++i) AppendFilter(pickup, REC_FILTER, manifest[i]);
+    Set(pickup, REC_LOAD, std::min(used, 1.0f));
+    pickup[REC_LOAD_WAIT] = 0;
+    if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: %zu resources to %zu sites, %.1f%% full",
+                      truck, count, stopCount, used * 100.0f);
+    return true;
+}
+
 static bool ExtendMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* settings, BYTE* primary, float load)
 {
-    const int cls = Get<int>(Ptr(truck, V_TYPE), T_CLASS);
     // Covered and open hulls share their cargo space. Tankers and other
     // specialty vehicles use separate loading rules.
-    if (!cfg.mixedCargo || !g_mixedHooks || (cls != 0 && cls != 1) ||
-        Get<int>(truck, V_STOP_INDEX) != 0 || CargoTotal(truck) != 0.0f ||
-        Ptr(truck, 0x398) || Count(truck, 0x3A0, 8)) return false;
+    if (!CanMixCargo(truck)) return false;
 
     BYTE* source = Stop(truck, 0);
     BYTE* first = Stop(truck, 1);
@@ -1045,7 +1245,7 @@ static constexpr unsigned logisticsCalls[]{0x1fff7d, 0x1fffc8};
 static constexpr unsigned registerACalls[]{0x15496e};
 static constexpr unsigned registerBCalls[]{0x154ace};
 static constexpr unsigned refreshLoadCalls[]{0x6d16d5};
-static constexpr unsigned roadTransferCalls[]{0x6ce523};
+static constexpr unsigned roadTransferCalls[]{0x6ce523, 0x6deee7};
 
 struct CallPatch {
     BYTE* site;
@@ -1148,6 +1348,67 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     return 0;
 }
 
+static bool InstallReservations(BYTE* page)
+{
+    BYTE* ra = FindUnique(SIG(SIG_REGISTER_A));
+    BYTE* rb = FindUnique(SIG(SIG_REGISTER_B));
+    if (!ra || !rb) {
+        Logf("EfficientLogistics  cargo reservation anchors differ");
+        return false;
+    }
+    g_registerA = (FnRegister)ra;
+    g_registerB = (FnRegister)rb;
+    WriteJump(page + 0x60, (void*)HookRegisterA);
+    WriteJump(page + 0x80, (void*)HookRegisterB);
+    CallPatch reservations[2 * REGISTER_CALLS];
+    Prepare(reservations, registerACalls, ra, page + 0x60);
+    Prepare(reservations + REGISTER_CALLS, registerBCalls, rb, page + 0x80);
+    return Redirect(reservations);
+}
+
+static void InstallMixedCargo(BYTE* page)
+{
+    BYTE* reserve = g_exeBase + 0x0c9690;
+    BYTE* refresh = g_exeBase + 0x6e4240;
+    BYTE* transfer = g_exeBase + 0x6bdd00;
+    static constexpr BYTE reserveEntry[]{0x48,0x83,0xec,0x28,0x4c,0x8b,0x51,0x10,
+                                         0x4c,0x8b,0xc9,0x4c,0x8b,0x41,0x08};
+    static constexpr BYTE refreshEntry[]{0x41,0x56,0x48,0x83,0xec,0x60,0x48,0x8b,0x81,
+                                         0xf8,0x04,0x00,0x00,0x4c,0x8b,0xf1};
+    static constexpr BYTE transferEntry[]{0x48,0x8b,0xc4,0x44,0x88,0x48,0x20,0x4c,0x89,0x40,0x18,
+                                          0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
+    if (memcmp(reserve, reserveEntry, sizeof(reserveEntry)) == 0 &&
+        memcmp(refresh, refreshEntry, sizeof(refreshEntry)) == 0 &&
+        memcmp(transfer, transferEntry, sizeof(transferEntry)) == 0) {
+        g_reserveFilter = (FnReserveFilter)reserve;
+        g_refreshLoad = (FnRefreshLoad)refresh;
+        g_transfer = (FnTransfer)transfer;
+        g_world = g_exeBase + 0xa1ef20;
+        WriteJump(page + 0xa0, (void*)HookRefreshLoad);
+        WriteJump(page + 0xc0, (void*)HookTransfer);
+        CallPatch mixed[1 + sizeof(roadTransferCalls) / sizeof(*roadTransferCalls)];
+        Prepare(mixed, refreshLoadCalls, refresh, page + 0xa0);
+        Prepare(mixed + 1, roadTransferCalls, transfer, page + 0xc0);
+        g_mixedHooks = Redirect(mixed);
+    }
+    Logf("EfficientLogistics  [mixed] cargo hooks %s", g_mixedHooks ? "ready" : "unavailable");
+    if (!g_mixedHooks) return;
+
+    BYTE* source = g_exeBase + 0x16e290;
+    BYTE* stock = g_exeBase + 0x16a490;
+    static constexpr BYTE sourceEntry[]{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,
+                                        0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x20};
+    static constexpr BYTE stockEntry[]{0x48,0x89,0x5c,0x24,0x10,0x57,0x48,0x83,0xec,0x60,
+                                       0x49,0x8b,0xc0,0x48,0x8b,0xda,0x48,0x8b,0xf9};
+    if (memcmp(source, sourceEntry, sizeof(sourceEntry)) == 0 &&
+        memcmp(stock, stockEntry, sizeof(stockEntry)) == 0) {
+        g_constructionSource = (FnConstructionSource)source;
+        g_constructionStock = (FnConstructionStock)stock;
+    }
+    Logf("EfficientLogistics  [construction mixed] %s",
+         g_constructionSource ? "ready" : "source anchors differ");
+}
+
 extern "C" __declspec(dllexport) int TsmPluginStart(void)
 {
     // The signatures identify code, but the object layouts are specific to this build.
@@ -1198,57 +1459,26 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
             Logf("EfficientLogistics  [trace] other vehicles' stops are logged");
         } else Logf("EfficientLogistics  [trace] insert stop hook refused");
     }
-    if (cfg.logistics) {
-        BYTE* ld  = FindUnique(SIG(SIG_LOG_DISPATCH));
-        BYTE* acc = FindUnique(SIG(SIG_ACCEPT));
-        BYTE* upd = FindUnique(SIG(SIG_JOB_UPDATE));
-        BYTE* ra  = FindUnique(SIG(SIG_REGISTER_A));
-        BYTE* rb  = FindUnique(SIG(SIG_REGISTER_B));
-        BYTE* cs  = FindUnique(SIG(SIG_COPY_SETTINGS));
-        if (!ld || !acc || !upd || !ra || !rb || !cs) {
-            Logf("EfficientLogistics  distribution anchors differ; distribution left disabled");
-        } else {
-            g_logDispatch = (FnLogDispatch)ld;
-            g_accept      = (FnAccept)acc;
-            g_jobUpdate   = (FnJobUpdate)upd;
-            g_registerA   = (FnRegister)ra;
-            g_registerB   = (FnRegister)rb;
-            g_copySettings = (FnCopySettings)cs;
-            WriteJump(page + 0x40, (void*)HookLogDispatch);
-            WriteJump(page + 0x60, (void*)HookRegisterA);
-            WriteJump(page + 0x80, (void*)HookRegisterB);
-            CallPatch distribution[LOG_DISPATCH_CALLS + 2 * REGISTER_CALLS];
-            Prepare(distribution, logisticsCalls, ld, page + 0x40);
-            Prepare(distribution + LOG_DISPATCH_CALLS, registerACalls, ra, page + 0x60);
-            Prepare(distribution + LOG_DISPATCH_CALLS + REGISTER_CALLS, registerBCalls, rb, page + 0x80);
-            const bool ready = Redirect(distribution);
-            Logf("EfficientLogistics  [logistics] dispatch +%06llX, register +%06llX / +%06llX: %s",
-                 (unsigned long long)(ld - g_exeBase), (unsigned long long)(ra - g_exeBase),
-                 (unsigned long long)(rb - g_exeBase), ready ? "hooked" : "refused");
-            if (ready) {
-                BYTE* reserve = g_exeBase + 0x0c9690;
-                BYTE* refresh = g_exeBase + 0x6e4240;
-                BYTE* transfer = g_exeBase + 0x6bdd00;
-                static constexpr BYTE reserveEntry[]{0x48,0x83,0xec,0x28,0x4c,0x8b,0x51,0x10,
-                                                     0x4c,0x8b,0xc9,0x4c,0x8b,0x41,0x08};
-                static constexpr BYTE refreshEntry[]{0x41,0x56,0x48,0x83,0xec,0x60,0x48,0x8b,0x81,
-                                                     0xf8,0x04,0x00,0x00,0x4c,0x8b,0xf1};
-                static constexpr BYTE transferEntry[]{0x48,0x8b,0xc4,0x44,0x88,0x48,0x20,0x4c,0x89,0x40,0x18,
-                                                      0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
-                if (memcmp(reserve, reserveEntry, sizeof(reserveEntry)) == 0 &&
-                    memcmp(refresh, refreshEntry, sizeof(refreshEntry)) == 0 &&
-                    memcmp(transfer, transferEntry, sizeof(transferEntry)) == 0) {
-                    g_reserveFilter = (FnReserveFilter)reserve;
-                    g_refreshLoad   = (FnRefreshLoad)refresh;
-                    g_transfer      = (FnTransfer)transfer;
-                    WriteJump(page + 0xa0, (void*)HookRefreshLoad);
-                    WriteJump(page + 0xc0, (void*)HookTransfer);
-                    CallPatch mixed[2];
-                    Prepare(mixed, refreshLoadCalls, refresh, page + 0xa0);
-                    Prepare(mixed + 1, roadTransferCalls, transfer, page + 0xc0);
-                    g_mixedHooks = Redirect(mixed);
-                }
-                Logf("EfficientLogistics  [mixed] cargo hooks %s", g_mixedHooks ? "ready" : "unavailable");
+    if (InstallReservations(page)) {
+        InstallMixedCargo(page);
+        if (cfg.logistics) {
+            BYTE* ld = FindUnique(SIG(SIG_LOG_DISPATCH));
+            BYTE* acc = FindUnique(SIG(SIG_ACCEPT));
+            BYTE* upd = FindUnique(SIG(SIG_JOB_UPDATE));
+            BYTE* cs = FindUnique(SIG(SIG_COPY_SETTINGS));
+            if (!ld || !acc || !upd || !cs) {
+                Logf("EfficientLogistics  distribution anchors differ; distribution left disabled");
+            } else {
+                g_logDispatch = (FnLogDispatch)ld;
+                g_accept = (FnAccept)acc;
+                g_jobUpdate = (FnJobUpdate)upd;
+                g_copySettings = (FnCopySettings)cs;
+                WriteJump(page + 0x40, (void*)HookLogDispatch);
+                CallPatch distribution[LOG_DISPATCH_CALLS];
+                Prepare(distribution, logisticsCalls, ld, page + 0x40);
+                const bool ready = Redirect(distribution);
+                Logf("EfficientLogistics  [logistics] dispatch +%06llX: %s",
+                     (unsigned long long)(ld - g_exeBase), ready ? "hooked" : "refused");
             }
         }
     }

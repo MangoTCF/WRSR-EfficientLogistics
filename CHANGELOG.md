@@ -1,9 +1,14 @@
 # Changelog · Список изменений
 
+## 1.3.0 · Mixed construction deliveries / Смешанные грузы для строек
+
+- Road construction offices can combine compatible materials on a covered or open-hull truck when both materials share a configured pickup. The game accounts for each material separately at its assigned worksite.
+- Автомобильные строительные конторы могут везти совместимые материалы одним крытым или бортовым грузовиком, если контора забирает их в одном месте. Игра учитывает каждый материал отдельно на назначенной стройке.
+
 ## 1.2.0 · Mixed cargo / Смешанные грузы
 
 - Road distribution offices can send covered and open-hull trucks with several compatible resources on board. A truck uses spare space to pick up goods at one stop and can deliver them to one or more destinations.
-- The planner accounts for each resource’s share of truck capacity and reserves it separately at the destination. Mixed routes keep their cargo plan and loading progress when a save is reloaded.
+- The planner accounts for each resource's share of truck capacity and reserves it separately at the destination. Mixed routes keep their cargo plan and loading progress when a save is reloaded.
 - Mixed cargo is enabled by default. Set `mixed_cargo = 0` to dispatch new trips with a single resource at a time.
 - Verified on Steam x64 1.2.0.9 with TesmioLoader 0.4.6. After reloading a save, one truck collected food, clothes and electronics from customs, delivered all three to a warehouse and returned empty.
 
@@ -16,5 +21,5 @@
 
 ## 1.1.0 · TesmioLoader port / Порт для TesmioLoader
 
-- Ported Fantic’s Efficient Logistics to Steam x64 1.2.0.9 and TesmioLoader 0.4.6.
+- Ported Fantic's Efficient Logistics to Steam x64 1.2.0.9 and TesmioLoader 0.4.6.
 - Перенесён мод Efficient Logistics от Fantic на Steam x64 1.2.0.9 и TesmioLoader 0.4.6.
