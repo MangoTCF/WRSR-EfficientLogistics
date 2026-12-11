@@ -225,6 +225,93 @@ void mixedDistribution()
     assert(nearlyEqual(firstReserve[0].amount, 5.0f));
     assert(nearlyEqual(firstReserve[1].amount, 3.0f));
     assert(nearlyEqual(secondReserve[0].amount, 4.0f));
+
+    // Exiting pickup when all entries are already negative must still mark phase complete.
+    Set(vehicle, V_STOP_INDEX, 0);
+    Set(vehicle, V_TRANSFER_PHASE, 1);
+    assert(HookTransfer(vehicle, nullptr, nullptr, 0, 0, 0, 0, 0));
+    assert(Get<int>(vehicle, V_TRANSFER_PHASE) == 2);
+}
+
+void mixedDistributionSharedResourceAndRefresh()
+{
+    setupTruck();
+    Set<BYTE*>(office, 0x318, officeType);
+    Set<int>(officeType, 0x368, TYPE_SUPPLY_BASE);
+    Set<int>(vehicleType, T_CLASS, 1);
+    Set<float>(vehicleType, T_CAPACITY, 20.0f);
+    BYTE other[sizeof(resource)]{};
+    Set(resource, R_UNIT + 0x20, 1.0f);
+    Set(other, R_UNIT + 0x20, 1.0f);
+    CargoFilter load[3] = {{resource, 0.0f, 0}};
+    CargoFilter firstDelivery[2] = {{resource, 0.0f, 0}};
+    Cargo cargo[] = {{resource, 0.0f, 1.0f}, {other, 0.0f, 1.0f}};
+    setVector(vehicle, V_CARGO, cargo, 2);
+    setVector(Record(vehicle, 0), REC_FILTER, load, 1);
+    setVector(Record(vehicle, 1), REC_UNLOAD_FILTER, firstDelivery, 1);
+    Record(vehicle, 0)[REC_LOAD_ON] = 1;
+    Record(vehicle, 1)[REC_UNLOAD_ON] = 1;
+    Set(vehicle, V_STOP_INDEX, 0);
+    Set<BYTE*>(vehicle, V_OFFICE, office);
+
+    // first wants primary (5 t, already dispatched) + other (2 t); second wants primary (8 t).
+    BYTE jobs[2 * 0x80]{};
+    Set<BYTE*>(jobs, LJ_RESOURCE, other);
+    Set<BYTE*>(jobs, LJ_DEST, first);
+    Set<double>(jobs, LJ_ROOM, 2.05);
+    Set<BYTE*>(jobs + 0x80, LJ_RESOURCE, resource);
+    Set<BYTE*>(jobs + 0x80, LJ_DEST, second);
+    Set<double>(jobs + 0x80, LJ_ROOM, 8.05);
+    for (size_t i = 0; i < sizeof(jobs); i += 0x80) {
+        Set<BYTE*>(jobs + i, LJ_SOURCE, source);
+        Set<double>(jobs + i, LJ_AVAILABLE, 50.0);
+    }
+    setVector(office, B_JOBS, jobs, sizeof(jobs));
+    BYTE link[0x18]{};
+    BYTE settings[REC_SIZE]{};
+    Set<BYTE*>(link, 0x10, settings);
+    BYTE* links[] = {link};
+    setVector(office, B_LINKS, links, 1);
+    g_copySettings = [](BYTE*, BYTE*) {};
+    g_accept = [](BYTE*, BYTE*, BYTE*, BYTE*) -> char { return 1; };
+    static int refreshedJobs = 0;
+    refreshedJobs = 0;
+    g_jobUpdate = [](BYTE*, BYTE*, BYTE*) { ++refreshedJobs; };
+    g_insertStop = [](BYTE* truck, BYTE* site, int after, char raw) {
+        const char inserted = insertStop(truck, site, after, raw);
+        static CargoFilter delivery[2];
+        setVector(Record(truck, after + 1), REC_UNLOAD_FILTER, delivery, 0);
+        return inserted;
+    };
+    Cargo sourceReserve[] = {{resource, -5.0f, 0.0f}, {other, 0.0f, 0.0f}};
+    Cargo firstReserve[] = {{resource, 20.0f, 0.0f}, {other, 0.0f, 0.0f}};
+    Cargo secondReserve[] = {{resource, 0.0f, 0.0f}};
+    setVector(source, B_RESERVED_B, sourceReserve, 2);
+    setVector(first, B_RESERVED_B, firstReserve, 2);
+    setVector(second, B_RESERVED_B, secondReserve, 1);
+    cfg.mixedCargo = 1;
+    g_mixedHooks = true;
+    assert(ExtendLogistics(world, vehicle, office) == nullptr);
+    // Both added jobs must be refreshed, not just the last one.
+    assert(refreshedJobs == 2);
+    checkRoute(15.0f / 20.0f);
+    assert(nearlyEqual(load[0].amount, 13.0f));
+    assert(nearlyEqual(load[1].amount, 2.0f));
+    assert(nearlyEqual(sourceReserve[0].amount, -13.0f));
+    assert(nearlyEqual(sourceReserve[1].amount, -2.0f));
+    assert(nearlyEqual(firstReserve[0].amount, 5.0f));
+    assert(nearlyEqual(firstReserve[1].amount, 2.0f));
+    assert(nearlyEqual(secondReserve[0].amount, 8.0f));
+
+    // Partial pickup (only 7 t of resource loaded) splits 5 t to first and 2 t to second.
+    firstReserve[0].amount = firstReserve[1].amount = secondReserve[0].amount = 0.0f;
+    cargo[0].amount = 7.0f;
+    cargo[1].amount = 2.0f;
+    Set(vehicle, V_STOP_INDEX, 1);
+    RegisterMixed(vehicle, Record(vehicle, 0), B_RESERVED_B);
+    assert(nearlyEqual(firstReserve[0].amount, 5.0f));
+    assert(nearlyEqual(firstReserve[1].amount, 2.0f));
+    assert(nearlyEqual(secondReserve[0].amount, 2.0f));
 }
 
 BYTE constructionSteel[sizeof(resource)];
@@ -339,6 +426,73 @@ void mixedConstruction()
         assert(HookTransit(world, constructionSteel, vehicle, plannedSite, 0) == 0.0f);
     }
 }
+
+void mixedConstructionSharedMaterialAndReturnDiscard()
+{
+    setupTruck();
+    Set<int>(officeType, 0x368, TYPE_CONSTRUCTION_OFFICE);
+    Set<BYTE*>(office, 0x318, officeType);
+    Set<BYTE*>(vehicle, V_OFFICE, office);
+    Set(vehicle, V_STOP_INDEX, 0);
+    Set<float>(vehicleType, T_CAPACITY, 20.0f);
+    Set<float>(resource, R_UNIT + 0x20, 1.0f);
+    Set<float>(constructionSteel, R_UNIT + 0x20, 1.0f);
+    Set<float>(Record(vehicle, 0), REC_LOAD, 4.0f / 20.0f);
+
+    CargoFilter pickup[3]{{resource, 0, 0}};
+    CargoFilter delivery[3]{{resource, 0, 0}};
+    Cargo cargo[]{{resource, 0, 1}, {constructionSteel, 0, 1}};
+    setVector(vehicle, V_CARGO, cargo, 2);
+    setVector(Record(vehicle, 0), REC_FILTER, pickup, 1);
+    setVector(Record(vehicle, 1), REC_UNLOAD_FILTER, delivery, 1);
+    Record(vehicle, 0)[REC_LOAD_ON] = 1;
+    Record(vehicle, 1)[REC_UNLOAD_ON] = 1;
+    BYTE* work[]{first, second};
+    setVector(office, B_OFFICE_SITES, work, 2);
+    BYTE job[0x40]{};
+    Set<BYTE*>(job, J_TRUCK, vehicle);
+    Set<BYTE*>(job, J_SITE, first);
+    Set<BYTE*>(job, J_SOURCE, source);
+    Set<BYTE*>(job, J_RESOURCE, resource);
+    g_constructionSource = [](BYTE*, BYTE*, BYTE*, char) { return source; };
+    g_constructionStock = [](BYTE*, BYTE*, BYTE*, float) -> char { return 1; };
+    // first needs 3 t steel in addition to 4 t resource; second needs 6 t resource.
+    g_need = [](BYTE*, BYTE* site, BYTE* res, char, float*) {
+        if (site == first && res == constructionSteel) return 3.0f;
+        if (site == second && res == resource) return 6.0f;
+        return 0.0f;
+    };
+    static CargoFilter secondDelivery[2];
+    g_insertStop = [](BYTE* truck, BYTE* site, int after, char raw) {
+        const char result = insertStop(truck, site, after, raw);
+        setVector(Record(truck, after + 1), REC_UNLOAD_FILTER, secondDelivery, 0);
+        return result;
+    };
+    assert(Extend(world, job, office) == nullptr);
+    assert(Count(vehicle, V_STOPS, 8) == 4);
+    assert(nearlyEqual(pickup[0].amount, 10.2f));
+    assert(nearlyEqual(pickup[1].amount, 3.2f));
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, first, 0), 4.0f));
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, second, 0), 6.0f));
+    assert(nearlyEqual(HookTransit(world, constructionSteel, vehicle, first, 0), 3.0f));
+
+    // Partial pickup (only 7 t of resource) allocates 4 t to first and 3 t to second.
+    pickup[0].amount = -pickup[0].amount;
+    cargo[0].amount = 7.0f;
+    cargo[1].amount = 3.2f;
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, first, 0), 4.0f));
+    assert(nearlyEqual(HookTransit(world, resource, vehicle, second, 0), 3.0f));
+
+    // Returning to office with leftover cargo clears it when clearRest is set.
+    cfg.clearRest = 1;
+    g_discard = [](BYTE* truck, char) {
+        for (size_t i = 0; i < Count(truck, V_CARGO, sizeof(Cargo)); ++i)
+            Set(Item(truck, V_CARGO, sizeof(Cargo), i), 8, 0.0f);
+    };
+    Set(vehicle, V_STOP_INDEX, 3);
+    assert(HookTransit(world, resource, vehicle, first, 0) == 0.0f);
+    assert(CargoTotal(vehicle) == 0.0f);
+}
 }
 
 int main()
@@ -353,8 +507,10 @@ int main()
     construction();
     distribution();
     mixedDistribution();
+    mixedDistributionSharedResourceAndRefresh();
     cfg.margin = 0.2f;
     mixedConstruction();
+    mixedConstructionSharedMaterialAndReturnDiscard();
     DeleteCriticalSection(&g_lock);
     std::puts("Construction, road distribution and mixed-cargo route fixtures passed.");
 }

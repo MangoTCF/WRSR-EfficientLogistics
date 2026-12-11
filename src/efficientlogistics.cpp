@@ -32,7 +32,7 @@
 #include <math.h>
 #include <unordered_map>
 
-#define CL_VERSION "1.3.0"
+#define CL_VERSION "1.3.1"
 #define CL_INI     "plugins\\efficientlogistics_tesmio.ini"
 
 // ---------------------------------------------------------------- signatures (1.2.0.9)
@@ -225,6 +225,7 @@ struct Plan {
 static std::unordered_map<BYTE*, Plan> g_plans;     // by truck, under g_lock
 static bool ExtendConstructionMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* primary, float load);
 static BYTE* ConstructionManifest(const BYTE* truck);
+static void ClearReturnedConstruction(BYTE* truck);
 static float ConstructionTransit(const BYTE* truck, const BYTE* site, const BYTE* resource);
 
 // The truck still runs the trip the plan describes.
@@ -270,8 +271,10 @@ static bool Finished(BYTE* truck, const Plan& p)
 // more than the share.
 static float HookTransit(BYTE* world, BYTE* res, BYTE* truck, BYTE* site, char flag)
 {
-    if (truck && site && !flag && ConstructionManifest(truck))
+    if (truck && site && !flag && ConstructionManifest(truck)) {
+        ClearReturnedConstruction(truck);
         return ConstructionTransit(truck, site, res);
+    }
     float game = g_transit(world, res, truck, site, flag);
     if (!truck || !site || flag) return game;
     EnterCriticalSection(&g_lock);
@@ -425,6 +428,7 @@ static char HookDispatch(BYTE* world, BYTE* job, BYTE* office)
 {
     BYTE* truck = job ? Ptr(job, J_TRUCK) : 0;
     if (truck) {
+        if (ConstructionManifest(truck)) ClearReturnedConstruction(truck);
         EnterCriticalSection(&g_lock);
         auto it = g_plans.find(truck);
         bool had = it != g_plans.end();
@@ -637,26 +641,46 @@ static BYTE* ConstructionManifest(const BYTE* truck)
     return rec && ReadFilter(rec, REC_FILTER, 0).tag == constructionTag ? rec : nullptr;
 }
 
+static void ClearReturnedConstruction(BYTE* truck)
+{
+    // TODO: replace blanket discard-on-return with a proper leftover cargo
+    // handling system (e.g. re-routing/reusing remaining materials on the next trip).
+    if (!cfg.clearRest || !truck || !g_discard) return;
+    const size_t stops = Count(truck, V_STOPS, 8);
+    const int at = Get<int>(truck, V_STOP_INDEX);
+    if (stops < 3 || at < (int)stops - 1) return;
+    const float left = CargoTotal(truck);
+    if (left > 0.0f) {
+        g_discard(truck, 0);
+        if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: returned with %.2f t left, discarded",
+                          truck, left);
+    }
+}
+
 static float ConstructionTransit(const BYTE* truck, const BYTE* site, const BYTE* resource)
 {
     const auto at = std::max(0, Get<int>(truck, V_STOP_INDEX));
     const size_t stops = Count(truck, V_STOPS, 8);
+    bool pendingPickup = false;
+    if (at == 0) {
+        BYTE* pickup = Record(truck, 0);
+        for (size_t j = 0, count = Count(pickup, REC_FILTER, sizeof(CargoFilter)); j < count; ++j) {
+            const auto load = ReadFilter(pickup, REC_FILTER, j);
+            if (load.resource == resource && load.amount > 0.0f) { pendingPickup = true; break; }
+        }
+    }
+    float remaining = CargoOf(truck, resource);
     for (size_t stop = std::max(1, at); stop + 1 < stops; ++stop) {
-        if (Stop(truck, stop) != site) continue;
         BYTE* rec = Record(truck, stop);
         if (!rec[REC_UNLOAD_ON]) continue;
         for (size_t i = 0, n = Count(rec, REC_UNLOAD_FILTER, sizeof(CargoFilter)); i < n; ++i) {
             const auto entry = ReadFilter(rec, REC_UNLOAD_FILTER, i);
             if (entry.resource != resource || entry.tag != constructionTag) continue;
-            if (!(entry.amount > 0.0f)) return 0.0f;
-            if (at == 0) {
-                BYTE* pickup = Record(truck, 0);
-                for (size_t j = 0, count = Count(pickup, REC_FILTER, sizeof(CargoFilter)); j < count; ++j) {
-                    const auto load = ReadFilter(pickup, REC_FILTER, j);
-                    if (load.resource == resource && load.amount > 0.0f) return entry.amount;
-                }
-            }
-            return std::min(entry.amount, CargoOf(truck, resource));
+            const float share = !(entry.amount > 0.0f) ? 0.0f :
+                pendingPickup ? entry.amount : std::min(entry.amount, remaining);
+            if (Stop(truck, stop) == site) return share;
+            if (!pendingPickup && share > 0.0f) remaining = std::max(0.0f, remaining - share);
+            break;
         }
     }
     return 0.0f;
@@ -672,17 +696,32 @@ static void RegisterMixed(const BYTE* truck, const BYTE* rec, size_t list)
         const float cargo = CargoOf(truck, load.resource);
         if (at == 0 && load.amount > cargo)
             AddReserved(Stop(truck, 0), list, load.resource, cargo - load.amount);
-        const float inbound = at == 0 && load.amount > 0.0f ? load.amount : cargo;
+        float remaining = at == 0 && load.amount > 0.0f ? load.amount : cargo;
         for (size_t stop = std::max(1, at); stop + 1 < stops; ++stop) {
             BYTE* building = Stop(truck, stop);
             BYTE* settings = Record(truck, stop);
-            if (building && settings[REC_UNLOAD_ON] &&
-                FilterHas(settings, REC_UNLOAD_FILTER, load.resource)) {
-                const float reserved = load.tag == constructionTag ?
-                    ConstructionTransit(truck, building, load.resource) : inbound;
-                AddReserved(building, list, load.resource, reserved);
-                break;
+            if (!building || !settings[REC_UNLOAD_ON]) continue;
+            bool found = false;
+            CargoFilter unload = {};
+            for (size_t j = 0, m = Count(settings, REC_UNLOAD_FILTER, sizeof(CargoFilter)); j < m; ++j) {
+                const auto entry = ReadFilter(settings, REC_UNLOAD_FILTER, j);
+                if (entry.resource == load.resource) { found = true; unload = entry; break; }
             }
+            if (!found) continue;
+            if (load.tag == constructionTag) {
+                AddReserved(building, list, load.resource, ConstructionTransit(truck, building, load.resource));
+                continue;
+            }
+            if (unload.tag == mixedTag && unload.amount > 0.0f) {
+                const float share = std::min(unload.amount, remaining);
+                AddReserved(building, list, load.resource, share);
+                remaining = std::max(0.0f, remaining - share);
+                if (remaining <= 0.0f) break;
+                continue;
+            }
+            // Legacy mixed saves (v1.2.0) stored 0 in delivery filters and one destination per resource.
+            AddReserved(building, list, load.resource, remaining);
+            break;
         }
     }
 }
@@ -715,8 +754,8 @@ static char UnloadConstruction(BYTE* truck, BYTE* rec, int stop, BYTE* target, B
         }
         Set(item, 8, -entry.amount);
         Set(truck, V_IDLE_TIME, 0.0f);
-        if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: unload of %s at %p complete, %.3f t left",
-                          truck, reinterpret_cast<const char*>(entry.resource), site, CargoOf(truck, entry.resource));
+        if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: unload of %p at %p complete, %.3f t left",
+                          truck, entry.resource, site, CargoOf(truck, entry.resource));
         Set(truck, V_TRANSFER_PHASE, 0);
         return 0;
     }
@@ -777,6 +816,7 @@ static char HookTransfer(BYTE* truck, BYTE* target, BYTE* parent, char flags,
             return 0;
         }
     }
+    Set(truck, V_TRANSFER_PHASE, 2);
     return 1;
 }
 
@@ -826,6 +866,7 @@ static void HookRegisterA(BYTE* world, BYTE* truck)
 {
     if (truck && g_mixedHooks) {
         if (BYTE* rec = MixedLoadRecord(truck)) {
+            if (ReadFilter(rec, REC_FILTER, 0).tag == constructionTag) ClearReturnedConstruction(truck);
             RegisterMixed(truck, rec, B_RESERVED_A);
             return;
         }
@@ -838,6 +879,7 @@ static void HookRegisterB(BYTE* world, BYTE* truck)
 {
     if (truck && g_mixedHooks) {
         if (BYTE* rec = MixedLoadRecord(truck)) {
+            if (ReadFilter(rec, REC_FILTER, 0).tag == constructionTag) ClearReturnedConstruction(truck);
             RegisterMixed(truck, rec, B_RESERVED_B);
             return;
         }
@@ -904,47 +946,58 @@ static bool ExtendConstructionMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE
     const float primaryLoad = std::min(primaryNeed + cfg.margin, primaryCapacity);
     CargoFilter manifest[maxMixedCargo] = {{primary, primaryLoad, constructionTag}};
     BYTE* stops[maxMixedCargo] = {first};
+    struct PlannedDelivery { size_t stop; BYTE* resource; float amount; };
+    PlannedDelivery planned[maxMixedCargo] = {{0, primary, primaryNeed}};
     size_t stopCount = 1;
     size_t count = 1;
+    size_t plannedCount = 1;
     float used = primaryLoad / primaryCapacity;
     const bool customs = TypeId(source) == TYPE_CUSTOMS;
     for (int extra = 0; extra < cfg.maxExtra; ++extra) {
         BYTE* chosen = nullptr;
         BYTE* chosenSite = nullptr;
         size_t chosenStop = 0;
+        size_t chosenManifest = 0;
         float chosenCapacity = 0.0f;
         float chosenNeed = 0.0f;
-        float chosenLoad = 0.0f;
+        float chosenPickupDelta = 0.0f;
         float bestDistance = INFINITY;
         for (size_t i = 0, n = Count(truck, V_CARGO, sizeof(CargoFilter)); i < n; ++i) {
             BYTE* res = Ptr(Item(truck, V_CARGO, sizeof(CargoFilter), i), 0);
             if (!res || res == Ptr(world, W_WORKERS) || res == Ptr(world, W_SPECIAL)) continue;
-            auto* end = manifest + count;
-            if (std::find_if(manifest, end, [res](const CargoFilter& entry) {
-                return entry.resource == res;
-            }) != end) continue;
+            size_t manifestIdx = count;
+            for (size_t m = 0; m < count; ++m)
+                if (manifest[m].resource == res) { manifestIdx = m; break; }
+            const bool isNew = manifestIdx == count;
             const float cap = UnitCapacity(truck, res);
-            const float room = cap * (1.0f - used);
-            if (!(room >= cfg.minExtra) || g_capacity(truck, res, 1, 0) <= 0.0f ||
-                g_constructionSource(world, res, office, 1) != source) continue;
+            const float rawRoom = cap * (1.0f - used);
+            const float room = isNew ? rawRoom - cfg.margin : rawRoom;
+            if (!(room >= cfg.minExtra) || g_capacity(truck, res, 1, 0) <= 0.0f) continue;
+            if (res != primary && g_constructionSource(world, res, office, 1) != source) continue;
 
             const auto consider = [&](BYTE* site) {
                 if (!site || site == source || site == office ||
                     (cfg.maxDistance > 0.0f && Distance(first, site) > cfg.maxDistance)) return;
                 const size_t index = std::find(stops, stops + stopCount, site) - stops;
+                if (index < stopCount) {
+                    for (size_t p = 0; p < plannedCount; ++p)
+                        if (planned[p].stop == index && planned[p].resource == res) return;
+                }
                 const float distance = index < stopCount ? -1.0f : Distance(stops[stopCount - 1], site);
                 if (distance >= bestDistance) return;
                 const float need = g_need(world, site, res, 1, nullptr);
                 const float amount = std::min(need, room);
                 if (!(amount >= cfg.minExtra)) return;
-                const float pickupAmount = std::min(amount + cfg.margin, room);
-                if (!customs && !g_constructionStock(world, res, source, pickupAmount)) return;
+                const float pickupDelta = isNew ? amount + cfg.margin : amount;
+                const float totalLoad = (isNew ? 0.0f : manifest[manifestIdx].amount) + pickupDelta;
+                if (!customs && !g_constructionStock(world, res, source, totalLoad)) return;
                 chosen = res;
                 chosenSite = site;
                 chosenStop = index;
+                chosenManifest = manifestIdx;
                 chosenCapacity = cap;
                 chosenNeed = amount;
-                chosenLoad = pickupAmount;
+                chosenPickupDelta = pickupDelta;
                 bestDistance = distance;
             };
             consider(first);
@@ -953,37 +1006,57 @@ static bool ExtendConstructionMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE
         }
         if (!chosen) break;
 
-        if (chosenStop == stopCount) {
-            const size_t before = Count(truck, V_STOPS, 8);
-            g_insertStop(truck, chosenSite, (int)stopCount, 1);
-            if (Count(truck, V_STOPS, 8) != before + 1 ||
-                Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
-                Stop(truck, stopCount + 1) != chosenSite) break;
-            BYTE* added = Record(truck, stopCount + 1);
-            added[REC_LOAD_ON] = 0;
-            added[REC_UNLOAD_ON] = 1;
-            Set(added, REC_UNLOAD, 1.0f);
-            Set(added, REC_UNLOAD_FILTER + 8, Ptr(added, REC_UNLOAD_FILTER));
-            stops[stopCount++] = chosenSite;
-        }
-        delivery = Record(truck, chosenStop + 1);
-        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
-        AppendFilter(delivery, REC_UNLOAD_FILTER, {chosen, chosenNeed, constructionTag});
-        manifest[count++] = {chosen, chosenLoad, constructionTag};
-        used += chosenLoad / chosenCapacity;
+        if (chosenStop == stopCount) stops[stopCount++] = chosenSite;
+        planned[plannedCount++] = {chosenStop, chosen, chosenNeed};
+        if (chosenManifest == count) manifest[count++] = {chosen, chosenPickupDelta, constructionTag};
+        else manifest[chosenManifest].amount += chosenPickupDelta;
+        used += chosenPickupDelta / chosenCapacity;
     }
     if (count == 1) return false;
+
+    size_t committedStops = 1;
+    for (size_t s = 1; s < stopCount; ++s) {
+        const size_t before = Count(truck, V_STOPS, 8);
+        g_insertStop(truck, stops[s], (int)s, 1);
+        if (Count(truck, V_STOPS, 8) != before + 1 ||
+            Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
+            Stop(truck, s + 1) != stops[s]) break;
+        BYTE* added = Record(truck, s + 1);
+        added[REC_LOAD_ON] = 0;
+        added[REC_UNLOAD_ON] = 1;
+        Set(added, REC_UNLOAD, 1.0f);
+        Set(added, REC_UNLOAD_FILTER + 8, Ptr(added, REC_UNLOAD_FILTER));
+        ++committedStops;
+    }
+    CargoFilter finalManifest[maxMixedCargo] = {{primary, primaryLoad, constructionTag}};
+    size_t finalCount = 1;
+    float finalUsed = primaryLoad / primaryCapacity;
+    for (size_t p = 1; p < plannedCount; ++p) {
+        if (planned[p].stop >= committedStops) continue;
+        delivery = Record(truck, planned[p].stop + 1);
+        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
+        AppendFilter(delivery, REC_UNLOAD_FILTER, {planned[p].resource, planned[p].amount, constructionTag});
+        size_t m = 0;
+        for (; m < finalCount; ++m)
+            if (finalManifest[m].resource == planned[p].resource) break;
+        const bool isNew = m == finalCount;
+        const float delta = isNew ? planned[p].amount + cfg.margin : planned[p].amount;
+        if (isNew) finalManifest[finalCount++] = {planned[p].resource, delta, constructionTag};
+        else finalManifest[m].amount += delta;
+        finalUsed += delta / UnitCapacity(truck, planned[p].resource);
+    }
+    if (finalCount == 1) return false;
 
     Set(Item(Record(truck, 1), REC_UNLOAD_FILTER, sizeof(CargoFilter), 0), 0,
         CargoFilter{primary, primaryNeed, constructionTag});
     pickup = Record(truck, 0);
-    g_reserveFilter(pickup + REC_FILTER, count - 1);
+    g_reserveFilter(pickup + REC_FILTER, finalCount - 1);
     Set(pickup, REC_FILTER + 8, Ptr(pickup, REC_FILTER));
-    for (size_t i = 0; i < count; ++i) AppendFilter(pickup, REC_FILTER, manifest[i]);
-    Set(pickup, REC_LOAD, std::min(used, 1.0f));
+    for (size_t i = 0; i < finalCount; ++i) AppendFilter(pickup, REC_FILTER, finalManifest[i]);
+    Set(pickup, REC_LOAD, std::min(finalUsed, 1.0f));
     pickup[REC_LOAD_WAIT] = 0;
     if (cfg.log) Logf("EfficientLogistics  [construction mixed] truck %p: %zu resources to %zu sites, %.1f%% full",
-                      truck, count, stopCount, used * 100.0f);
+                      truck, finalCount, committedStops, finalUsed * 100.0f);
     return true;
 }
 
@@ -1001,16 +1074,22 @@ static bool ExtendMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* settings, 
     const float primaryCapacity = UnitCapacity(truck, primary);
     if (!(primaryCapacity > 0.0f && load > 0.0f)) return false;
 
+    const float primaryShare = load * primaryCapacity;
     BYTE* stops[maxMixedCargo] = {first};
+    BYTE* stopJob[maxMixedCargo] = {nullptr};
     size_t stopCount = 1;
-    CargoFilter manifest[maxMixedCargo] = {{primary, load * primaryCapacity, mixedTag}};
+    CargoFilter manifest[maxMixedCargo] = {{primary, primaryShare, mixedTag}};
+    float addedForManifest[maxMixedCargo] = {0.0f};
     size_t count = 1;
+    struct PlannedLogDelivery { size_t stop; BYTE* resource; float amount; BYTE* job; };
+    PlannedLogDelivery planned[maxMixedCargo] = {{0, primary, primaryShare, nullptr}};
+    size_t plannedCount = 1;
     float used = load;
     BYTE* last = first;
-    BYTE* refreshJob = nullptr;
     for (int extra = 0; extra < cfg.maxExtra; ++extra) {
         BYTE* bestJob = nullptr;
         size_t bestStop = 0;
+        size_t bestManifest = 0;
         float bestAmount = 0.0f;
         float bestCapacity = 0.0f;
         float bestDistance = INFINITY;
@@ -1020,22 +1099,30 @@ static bool ExtendMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* settings, 
             BYTE* dest = Ptr(job, LJ_DEST);
             if (!res || !dest || Ptr(job, LJ_SOURCE) != source || res == Ptr(world, W_SPECIAL) ||
                 dest == source || dest == office || TypeId(dest) == 0x14) continue;
-            auto* end = manifest + count;
-            if (std::find_if(manifest, end, [res](const CargoFilter& entry) {
-                return entry.resource == res;
-            }) != end) continue;
             if (cfg.maxDistance > 0.0f && Distance(first, dest) > cfg.maxDistance) continue;
             const size_t stop = std::find(stops, stops + stopCount, dest) - stops;
+            if (stop < stopCount) {
+                bool dup = false;
+                for (size_t p = 0; p < plannedCount; ++p)
+                    if (planned[p].stop == stop && planned[p].resource == res) { dup = true; break; }
+                if (dup) continue;
+            }
             const float distance = stop < stopCount ? -1.0f : Distance(last, dest);
             if (distance >= bestDistance) continue;
 
             const float cap = UnitCapacity(truck, res);
             if (!(cap > 0.0f) || g_capacity(truck, res, 0, 0) <= 0.0f) continue;
+            size_t manifestIdx = count;
+            for (size_t m = 0; m < count; ++m)
+                if (manifest[m].resource == res) { manifestIdx = m; break; }
+            const float avail = AvailableForPickup(office, job) -
+                (manifestIdx < count ? addedForManifest[manifestIdx] : 0.0f);
             const float room = (float)(Get<double>(job, LJ_ROOM) - Get<double>(job, LJ_FILLED)) - 0.05f;
-            const float amount = std::min({room, cap * (1.0f - used), AvailableForPickup(office, job)});
+            const float amount = std::min({room, cap * (1.0f - used), avail});
             if (!(amount >= cfg.minExtra) || !g_accept(world, job, truck, office)) continue;
             bestJob = job;
             bestStop = stop;
+            bestManifest = manifestIdx;
             bestDistance = distance;
             bestAmount = amount;
             bestCapacity = cap;
@@ -1043,40 +1130,72 @@ static bool ExtendMixed(BYTE* world, BYTE* truck, BYTE* office, BYTE* settings, 
         if (!bestJob) break;
 
         BYTE* dest = Ptr(bestJob, LJ_DEST);
+        BYTE* res = Ptr(bestJob, LJ_RESOURCE);
         if (bestStop == stopCount) {
-            const size_t before = Count(truck, V_STOPS, 8);
-            g_insertStop(truck, dest, (int)stopCount, 1);
-            if (Count(truck, V_STOPS, 8) != before + 1 || Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
-                Stop(truck, stopCount + 1) != dest) break;
-            InitDelivery(Record(truck, stopCount + 1), settings, bestJob);
-            stops[stopCount++] = dest;
+            stops[stopCount] = dest;
+            stopJob[stopCount] = bestJob;
+            ++stopCount;
             last = dest;
         }
-        BYTE* delivery = Record(truck, bestStop + 1);
-        BYTE* res = Ptr(bestJob, LJ_RESOURCE);
-        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
-        AppendFilter(delivery, REC_UNLOAD_FILTER, {res, 0.0f, 0});
-        manifest[count++] = {res, bestAmount, mixedTag};
+        planned[plannedCount++] = {bestStop, res, bestAmount, bestJob};
+        if (bestManifest == count) {
+            manifest[count] = {res, bestAmount, mixedTag};
+            addedForManifest[count] = bestAmount;
+            ++count;
+        } else {
+            manifest[bestManifest].amount += bestAmount;
+            addedForManifest[bestManifest] += bestAmount;
+        }
         used += bestAmount / bestCapacity;
-        refreshJob = bestJob;
     }
     if (count == 1) return false;
 
+    size_t committedStops = 1;
+    for (size_t s = 1; s < stopCount; ++s) {
+        const size_t before = Count(truck, V_STOPS, 8);
+        g_insertStop(truck, stops[s], (int)s, 1);
+        if (Count(truck, V_STOPS, 8) != before + 1 || Count(truck, V_RECORDS, REC_SIZE) != before + 1 ||
+            Stop(truck, s + 1) != stops[s]) break;
+        InitDelivery(Record(truck, s + 1), settings, stopJob[s]);
+        ++committedStops;
+    }
+    CargoFilter finalManifest[maxMixedCargo] = {{primary, primaryShare, mixedTag}};
+    size_t finalCount = 1;
+    float finalUsed = load;
+    BYTE* refreshJobs[maxMixedCargo];
+    size_t refreshCount = 0;
+    for (size_t p = 1; p < plannedCount; ++p) {
+        if (planned[p].stop >= committedStops) continue;
+        BYTE* delivery = Record(truck, planned[p].stop + 1);
+        g_reserveFilter(delivery + REC_UNLOAD_FILTER, 1);
+        AppendFilter(delivery, REC_UNLOAD_FILTER, {planned[p].resource, planned[p].amount, mixedTag});
+        size_t m = 0;
+        for (; m < finalCount; ++m)
+            if (finalManifest[m].resource == planned[p].resource) break;
+        if (m == finalCount) finalManifest[finalCount++] = {planned[p].resource, planned[p].amount, mixedTag};
+        else finalManifest[m].amount += planned[p].amount;
+        finalUsed += planned[p].amount / UnitCapacity(truck, planned[p].resource);
+        refreshJobs[refreshCount++] = planned[p].job;
+    }
+    if (finalCount == 1) return false;
+
+    Set(Item(Record(truck, 1), REC_UNLOAD_FILTER, sizeof(CargoFilter), 0), 0,
+        CargoFilter{primary, primaryShare, mixedTag});
     BYTE* rec = Record(truck, 0);
     // Undo the stock dispatch's reservation for its original source and
     // destination before publishing this trip's per-resource reservations.
     AddReserved(source, B_RESERVED_B, primary, primaryCapacity * load);
     AddReserved(first, B_RESERVED_B, primary, -GameReserved(truck, Record(truck, 1), primary, primaryCapacity));
-    g_reserveFilter(rec + REC_FILTER, count - 1);
+    g_reserveFilter(rec + REC_FILTER, finalCount - 1);
     Set(rec, REC_FILTER + 8, Ptr(rec, REC_FILTER));
-    for (size_t i = 0; i < count; ++i) AppendFilter(rec, REC_FILTER, manifest[i]);
-    Set(rec, REC_LOAD, std::min(used, 1.0f));
+    for (size_t i = 0; i < finalCount; ++i) AppendFilter(rec, REC_FILTER, finalManifest[i]);
+    Set(rec, REC_LOAD, std::min(finalUsed, 1.0f));
     rec[REC_LOAD_WAIT] = 0;
     RegisterMixed(truck, rec, B_RESERVED_B);
-    // Every selected job shares a source. One refresh covers them all.
-    g_jobUpdate(world, office, refreshJob);
+    // Refresh every added job so other-source jobs targeting any of these destinations update too.
+    for (size_t i = 0; i < refreshCount; ++i) g_jobUpdate(world, office, refreshJobs[i]);
     if (cfg.log) Logf("EfficientLogistics  [mixed] truck %p: %zu resources to %zu destinations, %.1f%% full",
-                      truck, count, stopCount, used * 100.0f);
+                      truck, finalCount, committedStops, finalUsed * 100.0f);
     return true;
 }
 
@@ -1447,7 +1566,7 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
     Prepare(construction + DISPATCH_CALLS, transitCalls, transit, page + 0x20);
     if (!Redirect(construction)) {
         Logf("EfficientLogistics  construction hooks refused");
-        VirtualFree(page, 0, MEM_RELEASE);
+        // AllocNear memory is never freed (see tesmio_api.h).
         return 1;
     }
     if (cfg.traceOthers) {

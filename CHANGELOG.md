@@ -1,5 +1,14 @@
 # Changelog · Список изменений
 
+## 1.3.1 · Mixed cargo fixes / Исправления смешанных грузов
+
+- Mixed distribution and construction trips can now combine both multiple compatible resources and multiple destinations needing the same resource on one run, splitting in-transit reservations per stop.
+- Distribution mixed dispatch now refreshes every added job so other-source jobs targeting earlier destinations update in the same tick.
+- Fixed pickup transfer phase completion when finishing without a final native transfer call, reserved `load_margin_t` upfront on mixed construction loads, cleared leftover cargo on mixed construction return legs when `clear_rest = 1`, fixed unsafe `%s` resource logging in `UnloadConstruction`, and stopped freeing `AllocNear` memory on hook failure.
+- Смешанные рейсы распределительных и строительных контор теперь могут объединять и разные совместимые грузы, и несколько адресов с одним и тем же ресурсом за один рейс, корректно распределяя резерв в пути по остановкам.
+- Смешанная отправка в распределительных офисах теперь обновляет все добавленные задания, а не только последнее.
+- Исправлено завершение фазы погрузки при пропуске последней записи, учёт `load_margin_t` на смешанных строительных рейсах, сброс остатка груза при возврате со стройки (`clear_rest = 1`), логирование ресурса в `UnloadConstruction` и освобождение памяти `AllocNear` при ошибке установки хуков.
+
 ## 1.3.0 · Mixed construction deliveries / Смешанные грузы для строек
 
 - Road construction offices can combine compatible materials on a covered or open-hull truck when both materials share a configured pickup. The game accounts for each material separately at its assigned worksite.
